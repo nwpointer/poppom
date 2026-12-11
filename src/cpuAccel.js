@@ -44,27 +44,92 @@ export function buildPyramid(h, N) {
 // Because both depth and height are normalised, c does not depend on displacement scale.
 // Search is limited to radius R texels; beyond R the bound (R/N)/(1-h_i) is exact-conservative.
 // NOTE: this is the CONSERVATIVE (Dummer) cone. The "relaxed" mode in the shader just scales c by a factor.
-export function buildCone(h, N, R, onProgress) {
+// eps > 0 additionally returns `coneEps`: the cone for a surface whose other texels are lowered by eps relative to
+// the apex, i.e. bumps up to eps (normalised height) above the apex no longer narrow the cone and may be stepped
+// through. That makes texel-scale noise stop choking the cones, at a bounded cost: only features lower than eps
+// can be missed (unlike scaling the whole cone, which also lets rays through tall thin features).
+export function buildCone(h, N, R, onProgress, eps = 0) {
   const W = 2 * R + 1, CMAX = 64, m = N - 1;
   const dist = new Float32Array(W * W);
   for (let dy = -R; dy <= R; dy++) for (let dx = -R; dx <= R; dx++) dist[(dy + R) * W + dx + R] = Math.hypot(dx, dy) / N;
-  const cone = new Float32Array(N * N);
+  const cone = new Float32Array(N * N), coneEps = eps > 0 ? new Float32Array(N * N) : null;
   for (let j = 0; j < N; j++) {
     for (let i = 0; i < N; i++) {
       const hi = h[j * N + i];
-      let best = (R / N) / Math.max(1 - hi, 1e-3);
+      let best = (R / N) / Math.max(1 - hi, 1e-3), bestE = best;
       for (let dy = -R; dy <= R; dy++) {
         const row = ((j + dy) & m) * N, drow = (dy + R) * W + R;
         for (let dx = -R; dx <= R; dx++) {
           const dh = h[row + ((i + dx) & m)] - hi;
-          if (dh > 1e-5) { const r = dist[drow + dx] / dh; if (r < best) best = r; }
+          if (dh > 1e-5) {
+            const r = dist[drow + dx] / dh; if (r < best) best = r;
+            if (dh > eps + 1e-5) { const re = dist[drow + dx] / (dh - eps); if (re < bestE) bestE = re; }
+          }
         }
       }
       cone[j * N + i] = best > CMAX ? CMAX : best;
+      if (coneEps) coneEps[j * N + i] = bestE > CMAX ? CMAX : bestE;
     }
     if (onProgress && (j & 7) === 7) onProgress((j + 1) / N);
   }
+  if (coneEps) cone.eps = coneEps;
   return cone;
+}
+
+// ---- relaxed, directional cone map ---------------------------------------------------------------
+// A relaxed cone may let a ray ENTER the surface but never leave it again, so a step that ends below the surface
+// brackets the first hit and nothing thin is skipped. (Scaling a conservative cone, as the "relax x" slider does,
+// has no such property.) One ratio per azimuth sector of the ray direction: an occluder behind the ray no longer
+// narrows the cone in front of it.
+//
+// Rule used here. Looking from the apex texel p (depth dp) along one azimuth, the surface is a profile s(x). A texel
+// k that is higher than the apex limits the cone only if some ray starting above p could come OUT of the surface
+// there, i.e. arrive at k from underneath the profile segment (k-1, k). That happens exactly when that segment,
+// extended back to x = 0, passes above the apex:  zc = (s_prev x_k - s_k x_prev) / (x_k - x_prev) < dp.
+// Front faces (zc >= dp) are skipped; the first back-facing texel bounds the cone:  r <= x_k / (dp - s_k).
+// Output: sectors ratios per texel (uv per unit normalised height), sector i centred on azimuth i * 2pi/sectors.
+export function buildRelaxedCones(h, N, R, sectors = 3, onProgress) {
+  const CMAX = 64, m = N - 1, W = 2 * R + 1;
+  const offs = [];
+  const secW = (2 * Math.PI) / sectors, overlap = (10 * Math.PI) / 180;   // texels near a sector edge count for both
+  for (let dy = -R; dy <= R; dy++) for (let dx = -R; dx <= R; dx++) {
+    const len = Math.hypot(dx, dy);
+    if (len === 0 || len > R + 0.5) continue;
+    const px = Math.round(dx * (1 - 1 / len)), py = Math.round(dy * (1 - 1 / len));   // one texel back towards the apex
+    const az = Math.atan2(dy, dx);
+    let mask = 0;
+    for (let k = 0; k < sectors; k++) {
+      let d = Math.abs(az - k * secW) % (2 * Math.PI); if (d > Math.PI) d = 2 * Math.PI - d;
+      if (d <= secW / 2 + overlap) mask |= 1 << k;
+    }
+    offs.push({ dx, dy, px, py, x: len / N, xp: Math.hypot(px, py) / N, mask });
+  }
+  offs.sort((a, b) => a.x - b.x);
+  const out = new Float32Array(N * N * sectors), best = new Float64Array(sectors);
+  for (let j = 0; j < N; j++) {
+    for (let i = 0; i < N; i++) {
+      const dp = 1 - h[j * N + i];
+      const far = (R / N) / Math.max(dp, 1e-3);               // nothing within R limits it: bound by the search radius
+      best.fill(Math.min(far, CMAX));
+      for (let o = 0; o < offs.length; o++) {
+        const f = offs[o];
+        const sk = 1 - h[((j + f.dy) & m) * N + ((i + f.dx) & m)];
+        const rise = dp - sk;
+        if (rise <= 1e-5 || f.xp === 0) continue;             // not above the apex, or adjacent to it
+        const r = f.x / rise;
+        let need = false;
+        for (let k = 0; k < sectors; k++) if ((f.mask >> k) & 1 && r < best[k]) { need = true; break; }
+        if (!need) continue;
+        const sp = 1 - h[((j + f.py) & m) * N + ((i + f.px) & m)];
+        const zc = (sp * f.x - sk * f.xp) / (f.x - f.xp);
+        if (zc >= dp - 1e-5) continue;                        // front face: a ray from above the apex cannot exit here
+        for (let k = 0; k < sectors; k++) if ((f.mask >> k) & 1 && r < best[k]) best[k] = r;
+      }
+      for (let k = 0; k < sectors; k++) out[(j * N + i) * sectors + k] = best[k];
+    }
+    if (onProgress && (j & 7) === 7) onProgress((j + 1) / N);
+  }
+  return out;
 }
 
 // ---- exact first-hit tracer (hierarchical max-mip traversal + exact bilinear patch solve) --------
@@ -208,4 +273,29 @@ export function bakeStartCache(h, N, { Nc, K, Smax }, onProgress) {
     }
   }
   return out;
+}
+
+
+// Horizon map for self-shadowing: for every texel and 8 azimuths (k * 45 degrees in uv space, u = +i, v = +j) the
+// steepest slope up to anything in that direction, max((h(q) - h(p)) / |q - p|) with distances in uv, so it is
+// independent of the displacement scale and tile size (the shader multiplies by scale x uvScale to get tan(elevation)).
+// Searched out to a quarter of the tile: every texel for the first 32, every 4th beyond. Stored as
+// round(255 * sqrt(min(slope, HORIZON_MAX) / HORIZON_MAX)) in two RGBA8 images (azimuths 0-3 and 4-7).
+export const HORIZON_MAX = 64;
+export function buildHorizon(h, N) {
+  const a = new Uint8Array(N * N * 4), b = new Uint8Array(N * N * 4), m = N - 1;
+  const dist = []; for (let d = 1; d <= Math.min(32, N / 4); d++) dist.push(d); for (let d = 36; d <= N / 4; d += 4) dist.push(d);
+  for (let k = 0; k < 8; k++) {
+    const cx = Math.cos((k * Math.PI) / 4), cy = Math.sin((k * Math.PI) / 4), out = k < 4 ? a : b, ch = k & 3;
+    const ox = dist.map((d) => Math.round(cx * d)), oy = dist.map((d) => Math.round(cy * d)), inv = dist.map((d, i) => N / Math.hypot(ox[i], oy[i]));
+    for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+      const h0 = h[j * N + i]; let best = 0;
+      for (let t = 0; t < dist.length; t++) {
+        const s = (h[((j + oy[t]) & m) * N + ((i + ox[t]) & m)] - h0) * inv[t];
+        if (s > best) best = s;
+      }
+      out[(j * N + i) * 4 + ch] = Math.round(255 * Math.sqrt(Math.min(best, HORIZON_MAX) / HORIZON_MAX));
+    }
+  }
+  return { a, b };
 }

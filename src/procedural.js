@@ -15,22 +15,56 @@ function hash2(i, j) {
   return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
 }
 
-export function proceduralCobble(N, { cells = 8, seed = 7 } = {}) {
+// sym4 = true makes the tile 4-fold rotationally symmetric about its corners (wallpaper group p4) as well as
+// tileable: stones, their colours and the grain are generated in orbits of the 90-degree rotation about texel (0, 0).
+// Any two faces of a cube (or cube-sphere) then agree along every shared edge, because unfolding one face next to
+// another is always a quarter-turn about a tile corner plus whole tiles. Needs an even cell count.
+export function proceduralCobble(N, { cells = 8, seed = 7, sym4 = false } = {}) {
   const rnd = mulberry32(seed);
-  const K = cells * cells;
-  const fx = new Float32Array(K), fy = new Float32Array(K), ch = new Float32Array(K);
-  const cr = new Float32Array(K), cg = new Float32Array(K), cb = new Float32Array(K);
-  for (let k = 0; k < K; k++) {
+  const K = cells * cells, KX = K + 2;                  // + 2 stones centred on the quarter-turn centres (sym4)
+  const fx = new Float32Array(KX), fy = new Float32Array(KX), ch = new Float32Array(KX);
+  const cr = new Float32Array(KX), cg = new Float32Array(KX), cb = new Float32Array(KX);
+  for (let k = 0; k < KX; k++) {
     fx[k] = 0.15 + 0.7 * rnd(); fy[k] = 0.15 + 0.7 * rnd();
     ch[k] = 0.72 + 0.28 * rnd();
     const g = 0.32 + 0.32 * rnd();
     cr[k] = g * (0.95 + 0.1 * rnd()); cg[k] = g * 0.92; cb[k] = g * (0.8 + 0.1 * rnd());
   }
+  // The quarter-turn centres are the tile corner and the tile centre. Four symmetric stones would meet in a point
+  // there (an X-shaped cut), so each centre gets one stone of its own, sitting exactly on it, and the four cells
+  // around it keep their stones at least 0.78 of a cell away so that the centre stone is about normal size.
+  // Only the tile's BORDER has to be symmetric for faces to agree along shared edges: a point on an edge is shaped
+  // by the stones of the two rows of cells on either side of it and nothing further in. So just the outer two
+  // rings of cells are made symmetric; the stones inside are left random, and the tile centre is an ordinary
+  // irregular stone. The corner keeps its own centred stone (it is a quarter-turn centre whatever the interior does).
+  const extra = sym4 ? [[0, 0]] : [], RING = 2;
+  const ring = (cx, cy) => Math.min(cx, cy, cells - 1 - cx, cells - 1 - cy);
+  if (sym4) {
+    const done = new Uint8Array(K);
+    const orbit = (cx, cy) => {
+      const k = cy * cells + cx; if (done[k]) return;
+      let x = cx, y = cy, ox = fx[k], oy = fy[k]; done[k] = 1;
+      for (let r = 0; r < 3; r++) {                     // (x, y) -> (-y, x): cell (cx, cy) -> (-cy - 1, cx), offset (fx, fy) -> (1 - fy, fx)
+        const nx = (((-y - 1) % cells) + cells) % cells, ny = x, k2 = ny * cells + nx;
+        fx[k2] = 1 - oy; fy[k2] = ox; ch[k2] = ch[k]; cr[k2] = cr[k]; cg[k2] = cg[k]; cb[k2] = cb[k]; done[k2] = 1;
+        x = nx; y = ny; const t = ox; ox = 1 - oy; oy = t;
+      }
+    };
+    for (const [ex, ey] of extra) { const k = ey * cells + ex; fx[k] = 0.55 + 0.3 * rnd(); fy[k] = 0.55 + 0.3 * rnd(); orbit(ex, ey); }
+    for (let cy = 0; cy < cells; cy++) for (let cx = 0; cx < cells; cx++) if (ring(cx, cy) < RING) orbit(cx, cy);
+  }
+  // one hash per orbit of the quarter-turn about texel (0, 0), so the grain is symmetric too
+  const hashS = !sym4 ? hash2 : (i, j) => {
+    let a = ((i % N) + N) % N, b = ((j % N) + N) % N, best = a + b * N;
+    for (let r = 0; r < 3; r++) { const t = a; a = (N - b) % N; b = t; best = Math.min(best, a + b * N); }
+    return hash2(best % N, (best / N) | 0);
+  };
+  const halfTexel = sym4 ? 0 : 0.5;                           // symmetric: texel (0, 0) sits exactly on the tile corner
   const height = new Float32Array(N * N);
   const albedo = new Uint8Array(N * N * 4);
   for (let j = 0; j < N; j++) {
     for (let i = 0; i < N; i++) {
-      const px = ((i + 0.5) / N) * cells, py = ((j + 0.5) / N) * cells;
+      const px = ((i + halfTexel) / N) * cells, py = ((j + halfTexel) / N) * cells;
       const cx0 = Math.floor(px), cy0 = Math.floor(py);
       let f1 = 9, f2 = 9, id1 = 0;
       for (let dy = -1; dy <= 1; dy++) {
@@ -42,12 +76,18 @@ export function proceduralCobble(N, { cells = 8, seed = 7 } = {}) {
           if (d < f1) { f2 = f1; f1 = d; id1 = k; } else if (d < f2) f2 = d;
         }
       }
+      for (let e = 0; e < extra.length; e++) {           // the stones on the quarter-turn centres (nearest periodic copy)
+        let dx = px - extra[e][0], dy = py - extra[e][1];
+        dx -= cells * Math.round(dx / cells); dy -= cells * Math.round(dy / cells);
+        const d = Math.hypot(dx, dy);
+        if (d < f1) { f2 = f1; f1 = d; id1 = K + e; } else if (d < f2) f2 = d;
+      }
       const edge = Math.min(Math.max((f2 - f1) / 0.42, 0), 1);
-      let h = Math.pow(edge, 0.55) * ch[id1] + (hash2(i, j) - 0.5) * 0.03;
+      let h = Math.pow(edge, 0.55) * ch[id1] + (hashS(i, j) - 0.5) * 0.03;
       h = Math.min(Math.max(h, 0), 1);
       height[j * N + i] = h;
       const shade = 0.3 + 0.7 * h;
-      const grain = 0.92 + 0.16 * hash2(i + 91, j + 17);
+      const grain = 0.92 + 0.16 * (sym4 ? hashS(i, j + N * 0) * 0.5 + hashS(j, i) * 0.5 : hash2(i + 91, j + 17));
       const o = (j * N + i) * 4;
       albedo[o] = Math.min(255, cr[id1] * shade * grain * 255 * 1.6);
       albedo[o + 1] = Math.min(255, cg[id1] * shade * grain * 255 * 1.6);

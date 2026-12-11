@@ -1,6 +1,6 @@
 // Texture sources: user-provided images (public/textures or file pickers) or the procedural cobblestone fallback.
 import { proceduralCobble, proceduralHard, normalFromHeight } from './procedural.js';
-export const PROCEDURALS = { cobble: 'procedural cobblestone', hard: 'procedural hard case (pillars, thin walls, terraces, blocks)' };
+export const PROCEDURALS = { cobble: 'procedural cobblestone', cobble4: 'procedural cobblestone, symmetric border (no seams on cube / sphere)', hard: 'procedural hard case (pillars, thin walls, terraces, blocks)' };
 export { normalFromHeight };
 
 const NAMES = {
@@ -72,7 +72,7 @@ export async function loadSource({ N, urls = {}, invert = false, channel = 0, fl
     normal = { w: bmp.width, h: bmp.height, data };
   }
   if (!height || !albedo) {
-    const p = procedural === 'hard' ? proceduralHard(N) : proceduralCobble(N);
+    const p = procedural === 'hard' ? proceduralHard(N) : proceduralCobble(N, { sym4: procedural === 'cobble4' });
     if (!height) height = p.height;
     if (!albedo) albedo = { w: N, h: N, data: p.albedo };
   }

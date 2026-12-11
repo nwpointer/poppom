@@ -2,6 +2,9 @@
 // rendered to an offscreen target (optionally with `repeat` stacked draws so GPU time dominates CPU submit time).
 // Quality = RMSE / PSNR of the final shaded image vs the dense displaced mesh.
 import * as THREE from 'three/webgpu';
+import { Fn, Loop, If, Break, float, vec4, sin, fract, uniform, screenCoordinate } from 'three/tsl';
+
+let ballastLoops = 0;   // calibrated once per page so every run uses the same ballast
 
 const RES = { '1080p': [1920, 1080], '1440p': [2560, 1440], '4K': [3840, 2160] };
 export const CAMERAS = [
@@ -125,52 +128,151 @@ export function renderTable(el, out, cfg) {
 // Each mode alone, full frame at width x height. Time = GPU-synchronised burst, ms per draw. Accuracy = share of
 // plane pixels whose hit lands within `threshold` screen pixels of the reference tracer's hit (debug view 'errpx').
 // ctx.views = [{ name }], ctx.setView(i) positions the camera (after the aspect is set, so culling sees it).
-export async function runIsolated(ctx, { modes, width, height, frames = 30, warm = 6, repeat = 1, threshold = 0.5, shots = false }) {
+export async function runIsolated(ctx, { modes, width, height, frames = 30, warm = 6, repeat = 1, threshold = 0.5, shots = false, motion = 0, conv = 12, tempMargin = null, ballast = 0 }) {
   const { renderer, scene, camera, U } = ctx;
   const device = renderer.backend.device;
   const rt = new THREE.RenderTarget(width, height, { type: THREE.UnsignedByteType, format: THREE.RGBAFormat, depthBuffer: true });
   const saved = { aspect: camera.aspect, auto: renderer.autoClear, thr: U.accThrPx.value };
   renderer.autoClear = true;
   U.accThrPx.value = threshold;
+  if (tempMargin != null && U.tempMargin) U.tempMargin.value = tempMargin;
   camera.aspect = width / height; camera.updateProjectionMatrix();
-  const frame = () => { renderer.setRenderTarget(rt); renderer.render(scene, camera); renderer.setRenderTarget(null); };
+  // modes tagged temporal / f16 render to a pair of RGBA16F targets used alternately: alpha carries the hit depth
+  // and the previous target is bound as the history texture (see OPT.temporal)
+  const f16 = [0, 1].map(() => new THREE.RenderTarget(width, height, { type: THREE.HalfFloatType, format: THREE.RGBAFormat, depthBuffer: true }));
+  for (const r of f16) { r.texture.minFilter = r.texture.magFilter = THREE.NearestFilter; r.texture.generateMipmaps = false; }
+  const blank = new THREE.DataTexture(new Uint8Array(4), 1, 1); blank.needsUpdate = true;   // "no history"
+  let flip = 0, useF16 = false, fresh = true, tick = 0;
+  // `motion` (metres per frame): temporal modes are measured with the camera translating, so their history is
+  // always one step stale. offsetCam(k) puts the camera k steps short of the view position.
+  const base = new THREE.Vector3(), dir = new THREE.Vector3(Math.SQRT1_2, 0, Math.SQRT1_2);
+  const offsetCam = (k) => { camera.position.copy(base).addScaledVector(dir, -k * motion); camera.updateMatrixWorld(); };
+  const frame8 = () => { renderer.setRenderTarget(rt); renderer.render(scene, camera); renderer.setRenderTarget(null); };
+  const frame = () => {
+    if (!useF16) return frame8();
+    if (U.frame) U.frame.value = ++tick;
+    if (motion) offsetCam(Math.abs((tick % 40) - 20));        // timing: sweep back and forth, one step per frame
+    ctx.setHistory(fresh ? blank : f16[1 - flip].texture); fresh = false;
+    renderer.setRenderTarget(f16[flip]); renderer.render(scene, camera); renderer.setRenderTarget(null);
+    flip = 1 - flip;
+    // the frame just drawn is the next one's history: remember its view-projection for reprojection
+    if (U.prevVP) U.prevVP.value.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+  };
+  // Timestamp queries (page loaded with ?ts, Chrome started with --enable-webgpu-developer-features): the GPU's own
+  // begin-to-end time of each render pass. No CPU-side floor. Frames are submitted one at a time in this mode so
+  // passes cannot overlap on the GPU.
+  const ts = !!renderer.backend.trackTimestamp;
+  const ballastCtx = new Set();
+  // Wall-clock per frame is max(CPU submit time, GPU time): a draw lighter than the CPU side (~0.15-0.25 ms) reads
+  // as the floor. `ballast` (ms) adds a fixed heavy full-screen pass to every timed frame so the GPU is always the
+  // bottleneck and a light draw adds its true cost; compare against a run that differs only in the light draw.
+  const ballastOn = ballast > 0;
+  let drawBallast = () => {}, timeBallast = async () => 0;
+  if (ballastOn) {
+    const bRT = new THREE.RenderTarget(width, height, { type: THREE.UnsignedByteType, format: THREE.RGBAFormat, depthBuffer: false });
+    const loops = uniform(ballastLoops || 64);
+    const bMat = new THREE.MeshBasicNodeMaterial();
+    bMat.fragmentNode = Fn(() => {
+      const a = float(0).toVar();
+      Loop(4096, ({ i }) => { If(float(i).greaterThanEqual(loops), () => { Break(); }); a.addAssign(sin(a.add(screenCoordinate.x).add(float(i)))); });
+      return vec4(fract(a), 0, 0, 1);
+    })();
+    const bScene = new THREE.Scene(), bCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+    const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), bMat); quad.frustumCulled = false; bScene.add(quad);
+    drawBallast = () => { renderer.setRenderTarget(bRT); renderer.render(bScene, bCam); renderer.setRenderTarget(null); };
+    const timeIt = async (n) => { const t0 = performance.now(); for (let i = 0; i < n; i++) drawBallast(); await device.queue.onSubmittedWorkDone(); return (performance.now() - t0) / n; };
+    timeBallast = timeIt;
+    await timeIt(4);
+    if (!ballastLoops) for (let k = 0; k < 6; k++) { const t = await timeIt(12); if (Math.abs(t - ballast) < 0.1 * ballast) break; loops.value = Math.max(4, Math.min(4096, Math.round(loops.value * ballast / Math.max(t, 0.05)))); }
+    ballastLoops = loops.value;
+    if (ts) {                                     // learn which render-context ids belong to the ballast pass
+      await renderer.resolveTimestampsAsync(THREE.TimestampQuery.RENDER);
+      for (let i = 0; i < 3; i++) { drawBallast(); await device.queue.onSubmittedWorkDone(); }
+      await renderer.resolveTimestampsAsync(THREE.TimestampQuery.RENDER);
+      for (const k of renderer.backend.timestampQueryPool.render.timestamps.keys()) ballastCtx.add(k.split(':')[2]);
+    }
+  }
+  let lastGpu = null, tsDebug = '';
   const burst = async (n) => {
+    if (ts) await renderer.resolveTimestampsAsync(THREE.TimestampQuery.RENDER);
     const t0 = performance.now();
-    for (let i = 0; i < n; i++) frame();
+    for (let i = 0; i < n; i++) { if (ballastOn) drawBallast(); frame(); if (ts) await device.queue.onSubmittedWorkDone(); }
     await device.queue.onSubmittedWorkDone();
-    return (performance.now() - t0) / n;
+    const wall = (performance.now() - t0) / n;
+    if (ts) {
+      // three's resolve returns only the last frame's total; the per-pass durations are in the pool's map. Take the
+      // median over the passes of this burst (ballast passes excluded by running timestamp bursts without ballast).
+      await renderer.resolveTimestampsAsync(THREE.TimestampQuery.RENDER);
+      // keep the measured pass only: the ballast pass (which just keeps the GPU from idling down) has its own
+      // render-context id, the third field of the query's uid. An empty pass can return garbage: drop those.
+      const d = [...renderer.backend.timestampQueryPool.render.timestamps].filter(([k, v]) => !ballastCtx.has(k.split(':')[2]) && v >= 0 && v < 1e4)
+        .map(([, v]) => v).sort((a, b) => a - b);
+      lastGpu = d.length ? d[d.length >> 1] : 0;
+      tsDebug = JSON.stringify({ passes: d.length, min: d[0], max: d[d.length - 1] });
+    }
+    return wall;
   };
   const rows = [];
   for (const mode of modes) {
     const tMode = performance.now();
-    const isGT = mode.id === 'geometry';
-    const row = { id: mode.id, label: mode.label, ms: [], accuracy: [], meanErrPx: [], coverage: [], triangles: [], shot: null };
+    const isGT = mode.id === 'geometry' || mode.id.split('@')[0] === 'clip';   // pure meshes: no POM hit to score
+    const wantF16 = /@.*(temporal|f16)/.test(mode.id);
+    const row = { id: mode.id, label: mode.label, ms: [], accuracy: [], meanErrPx: [], coverage: [], triangles: [], iters: [], gpu: [], ballast: [], shot: null };
     for (let vi = 0; vi < ctx.views.length; vi++) {
       ctx.log(`bench ${mode.id}: ${ctx.views[vi].name}`);
       ctx.setView(vi);
+      base.copy(camera.position); fresh = true;                  // never reuse another view's or mode's history
       // accuracy
       if (!isGT) {
         ctx.setRepeat(1);
+        if (wantF16) {                                         // let the history converge, then leave it bound
+          useF16 = true; ctx.applyMode(mode.id, 'shaded');
+          const nConv = conv;                                  // frames of history reuse before measuring
+          for (let i = 0; i < nConv; i++) {
+            tick = motion ? 20 + (nConv - i) : tick;             // ends one step short of the view position
+            frame();
+          }
+          if (motion) offsetCam(0);
+          if (U.frame) U.frame.value = ++tick;
+          ctx.setHistory(f16[1 - flip].texture);
+        }
+        useF16 = false;
         ctx.applyMode(mode.id, 'errpx');
         frame();
         const px = new Uint8Array(await renderer.readRenderTargetPixelsAsync(rt, 0, 0, width, height));
-        let n = 0, good = 0, err = 0;
+        let n = 0, good = 0, err = 0, its = 0;
         for (let o = 0; o < px.length; o += 4) {
           if (px[o + 2] < 128) continue;
-          n++; if (px[o + 1] >= 128) good++; err += px[o];
+          n++; if (px[o + 1] >= 128) good++; err += px[o]; its += px[o + 3];
         }
         row.accuracy.push(n ? good / n : 1); row.meanErrPx.push(n ? (err / n) * (8 / 255) : 0); row.coverage.push(n / (width * height));
+        row.iters.push(n ? (its / n) * (128 / 255) : 0);
       }
       // time. Slow modes (the dense mesh can be hundreds of ms) get fewer frames so a run stays bounded.
       ctx.applyMode(mode.id, 'shaded');
       ctx.setRepeat(repeat);
+      useF16 = wantF16;
       frame(); await device.queue.onSubmittedWorkDone();           // pipeline compile + first use
       const probe = await burst(2);
       const n = Math.max(4, Math.min(frames, Math.floor(400 / Math.max(probe, 0.01))));   // ~0.4 s of timed frames at most
       await burst(Math.max(1, Math.min(warm, Math.floor(n / 4))));
-      row.ms.push((await burst(n)) / repeat);
+      if (ballastOn && !ts) {
+        // paired rounds: ballast alone, ballast + this draw, ballast alone; the median difference is the draw's cost
+        const m = Math.max(8, Math.round(n / 3)), d = [];
+        for (let k = 0; k < 9; k++) { const b0 = await timeBallast(m), t = await burst(m), b1 = await timeBallast(m); d.push(t - (b0 + b1) / 2); }
+        d.sort((a, b) => a - b);
+        row.ms.push(d[4]); row.ballast.push(0);
+      } else if (ts) {
+        // the GPU sometimes runs a burst at a lower clock after idling: take the fastest of five bursts
+        let best = Infinity, wall = 0;
+        for (let k = 0; k < 5; k++) { wall = await burst(Math.max(6, n >> 1)); if (lastGpu != null && lastGpu < best) best = lastGpu; }
+        row.ms.push(wall / repeat); lastGpu = best;
+      } else row.ms.push((await burst(n)) / repeat);
+      if (lastGpu != null) { row.gpu.push(lastGpu / repeat); row.tsDebug = tsDebug; }
       row.triangles.push(ctx.triangles());
       ctx.setRepeat(1);
+      useF16 = false;
+      if (motion) offsetCam(0);
       if (shots && vi === 0) {
         frame();
         const px = await renderer.readRenderTargetPixelsAsync(rt, 0, 0, width, height);
@@ -186,6 +288,6 @@ export async function runIsolated(ctx, { modes, width, height, frames = 30, warm
   }
   renderer.setRenderTarget(null);
   camera.aspect = saved.aspect; camera.updateProjectionMatrix(); renderer.autoClear = saved.auto; U.accThrPx.value = saved.thr;
-  rt.dispose();
+  rt.dispose(); for (const r of f16) r.dispose();
   return { width, height, frames, repeat, threshold, cameras: ctx.views.map((c) => c.name), rows };
 }

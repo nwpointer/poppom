@@ -1,0 +1,21 @@
+{
+  "name": "pompom-lab",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "test:cpu": "node src/test-cpu.js",
+    "bench": "node scripts/bench.mjs"
+  },
+  "dependencies": {
+    "lil-gui": "^0.20.0",
+    "three": "^0.187.0"
+  },
+  "devDependencies": {
+    "puppeteer-core": "^26.1.0",
+    "vite": "^7.0.0"
+  }
+}

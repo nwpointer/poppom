@@ -4,6 +4,14 @@
   "description": "Parallax occlusion mapping for three.js WebGPU / TSL: cone-stepped relief with self-shadowing, as a drop-in material.",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nwpointer/poppom.git"
+  },
+  "homepage": "https://nwpointer.github.io/poppom/",
+  "bugs": {
+    "url": "https://github.com/nwpointer/poppom/issues"
+  },
   "keywords": [
     "three",
     "threejs",
@@ -28,7 +36,8 @@
   },
   "files": [
     "dist",
-    "src"
+    "src",
+    "README.md"
   ],
   "sideEffects": false,
   "scripts": {

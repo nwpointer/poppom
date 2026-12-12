@@ -1,6 +1,7 @@
 // Baking a height map into what the tracer samples, and saving / loading the result.
 import * as THREE from 'three/webgpu';
 import { buildCone, buildHorizon, coneEnc8, coneRadiusAt, HORIZON_MAX } from './bakeCore.js';
+export { HORIZON_MAX };
 
 const FORMAT = 1, MAGIC = 0x4d4f5050;               // 'PPOM'
 const CONE_RADIUS = 16, CONE_EPS = 0.04;
@@ -86,12 +87,39 @@ export class PomBake {
     this.horizonTextureA = dataTexture(data.horizonA, data.size, THREE.RGBAFormat);           // horizon slope, azimuths 0-3
     this.horizonTextureB = dataTexture(data.horizonB, data.size, THREE.RGBAFormat);           // azimuths 4-7
     this.slopeTexture = dataTexture(data.slope, data.size, THREE.RGBAFormat);
+    // max pyramid for the max-mip tracer, derived here (cheap) rather than saved: level 0 cell (i, j) = highest of the
+    // four texels (i..i+1, j..j+1), each further level = highest of its four children, down to 1 x 1
+    const N = data.size, m = N - 1, h = data.cone[0], l0 = new Uint8Array(N * N), levels = [l0];
+    for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+      const i1 = (i + 1) & m, j1 = ((j + 1) & m) * N;
+      l0[j * N + i] = Math.max(h[(j * N + i) * 2], h[(j * N + i1) * 2], h[(j1 + i) * 2], h[(j1 + i1) * 2]);
+    }
+    for (let S = N >> 1; S >= 1; S >>= 1) {
+      const a = levels[levels.length - 1], P = S * 2, b = new Uint8Array(S * S);
+      for (let j = 0; j < S; j++) for (let i = 0; i < S; i++) b[j * S + i] = Math.max(a[2 * j * P + 2 * i], a[2 * j * P + 2 * i + 1], a[(2 * j + 1) * P + 2 * i], a[(2 * j + 1) * P + 2 * i + 1]);
+      levels.push(b);
+    }
+    this.maxTexture = dataTexture(l0, N, THREE.RedFormat, levels);
+    this.maxTexture.magFilter = THREE.NearestFilter; this.maxTexture.minFilter = THREE.NearestMipmapNearestFilter;
   }
-  dispose() { for (const t of [this.coneTexture, this.horizonTextureA, this.horizonTextureB, this.slopeTexture]) t.dispose(); }
+  dispose() { for (const t of [this.coneTexture, this.horizonTextureA, this.horizonTextureB, this.slopeTexture, this.maxTexture]) t.dispose(); }
 }
 
 // image / url / raw data -> Float32Array heights, row 0 = v 0
 async function readHeights(source, size, channel, invert) {
+  if (source?.isTexture) {                       // a THREE.Texture: wait for its image if a loader is still fetching it
+    for (let i = 0; !(source.image && (source.image.data || source.image.width)); i++) {
+      if (i > 600) throw new Error('poppom: the height map texture never got an image');
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    const im = source.image;
+    if (im.data) {                               // DataTexture: channel `channel` of a square image
+      if (im.width !== im.height) throw new Error('poppom: a data height map must be square');
+      const n = im.width * im.height, ch = im.data.length / n, k = im.data instanceof Float32Array ? 1 : 1 / 255, d = new Float32Array(n);
+      for (let i = 0; i < n; i++) d[i] = im.data[i * ch + Math.min(channel, ch - 1)] * k;
+      source = { data: d, size: im.width };
+    } else source = im;
+  }
   if (source?.data && source.size && !(source instanceof (globalThis.ImageData || class {}))) {
     const N = source.size, out = source.data instanceof Float32Array ? source.data : Float32Array.from(source.data, (v) => v / 255);
     return { height: invert ? out.map((v) => 1 - v) : out, N };

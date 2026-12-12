@@ -1,7 +1,7 @@
 // poppom in a plain three.js scene (WebGPURenderer).
 import * as THREE from 'three/webgpu';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { bakeHeightMap, PomMaterial } from 'poppom';
+import { PomMaterial, PomGround } from 'poppom';
 import { stones } from '../stones.js';
 
 const renderer = new THREE.WebGPURenderer({ antialias: true });
@@ -18,29 +18,38 @@ const light = new THREE.DirectionalLight(0xffffff, 3);
 light.position.set(2, 3, 1.5);
 scene.add(light, new THREE.HemisphereLight(0xbfd4ff, 0x3a342c, 1));
 
-// 1. bake the height map once (or load a saved bake: `await loadBake('/stones.pombake')`)
-const { height, color } = stones(512);            // any height image works: bakeHeightMap('/height.png')
-const bake = await bakeHeightMap(height);
-
-// 2. use the material like MeshStandardMaterial, on any mesh with uvs
+// Use the material like MeshStandardMaterial, on any mesh with uvs. The height map is baked automatically (about a
+// second, once per height map; the surface is flat until then). To skip that at run time, save a bake and pass
+// `bake: await loadBake('/stones.pombake')` instead of heightMap.
+const { height, color } = stones(512);            // or simply heightMap: '/height.png'
+const method = new URLSearchParams(location.search).get('method') || 'cone';   // ?method=maxMip: slower, finds thin features
 const options = {
-  bake,
+  heightMap: height,
   map: color,
   depth: 0.06,                                    // world units
-  repeat: 2,
   roughness: 0.85,
-  lightDirection: light.position,                 // for the relief's self-shadow
+  method,
 };
-// clip: true gives the floor a real silhouette along its borders (rays that leave the patch are discarded)
-const material = new PomMaterial({ ...options, clip: true });
-const floor = new THREE.Mesh(new THREE.PlaneGeometry(4, 4).rotateX(-Math.PI / 2), material);
-const ball = new THREE.Mesh(new THREE.SphereGeometry(0.5, 64, 32), new PomMaterial(options));
-ball.position.y = 0.5;
-scene.add(floor, ball);
+// The ground: real displaced geometry within meshRadius of the camera (true depth and outline up close), parallax
+// occlusion beyond. For a small patch a plain mesh does: new PomMaterial({ ...options, repeat: 2, clip: true }).
+const floor = new PomGround({ ...options, size: 64, tile: 2, meshRadius: 6 });
+const ball = new THREE.Mesh(new THREE.SphereGeometry(0.5, 64, 32), new PomMaterial({ ...options, repeat: 2 }));
+ball.position.set(0, 0.5, -0.9);
+
+// shape: the relief continues around the edges of a rounded box / cylinder, with a true outline. The mesh is the
+// plain box / cylinder of the same size.
+const box = new THREE.Mesh(new THREE.BoxGeometry(0.8, 0.8, 0.8),
+  new PomMaterial({ ...options, method: 'cone', shape: { type: 'box', size: 0.8, edgeRadius: 0.1 } }));
+box.position.set(-0.9, 0.4, 0.4);
+const drum = new THREE.Mesh(new THREE.CylinderGeometry(0.4, 0.4, 0.8, 48),
+  new PomMaterial({ ...options, method: 'cone', shape: { type: 'cylinder', radius: 0.4, height: 0.8, edgeRadius: 0.1 } }));
+drum.position.set(0.9, 0.4, 0.4);
+scene.add(floor, ball, box, drum);
+const material = floor.far.material;
 
 addEventListener('resize', () => {
   camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
   renderer.setSize(innerWidth, innerHeight);
 });
 renderer.setAnimationLoop(() => renderer.render(scene, camera));
-window.poppomExample = { renderer, material };
+window.poppomExample = { renderer, material, floor };

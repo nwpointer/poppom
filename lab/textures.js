@@ -24,7 +24,7 @@ export async function probePublicTextures() {
   for (const kind of Object.keys(NAMES)) {
     for (const n of NAMES[kind]) {
       for (const e of EXTS) {
-        const u = await probe(`/textures/${n}.${e}`);
+        const u = await probe(`${import.meta.env.BASE_URL}textures/${n}.${e}`);
         if (u) { found[kind] = u; break; }
       }
       if (found[kind]) break;
@@ -57,7 +57,7 @@ function flipRows(data, w, h) {          // image rows are top-down; we store v-
 // data (cone maps of the large levels, horizon map), gzipped. Returns null when there is none or it is out of date.
 async function loadBaked(procedural, N) {
   try {
-    const r = await fetch(`/baked/${procedural}-${N}.pombake`);
+    const r = await fetch(`${import.meta.env.BASE_URL}baked/${procedural}-${N}.pombake`);
     if (!r.ok || !r.body) return null;
     const raw = await r.arrayBuffer(), magic = new Uint8Array(raw, 0, 2);
     if (magic[0] !== 0x1f || magic[1] !== 0x8b) return null;        // a dev server answers a missing file with its page

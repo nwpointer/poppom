@@ -5,7 +5,7 @@ benchmark. The library ships method 4b only; everything else here is for compari
 
 ```bash
 npm install
-npm run dev        # open the address it prints
+npm run dev        # open http://localhost:5183/ (hosted: https://nwpointer.github.io/poppom/)
 npm run bench      # headless Chrome on the real GPU: ms per frame and accuracy per method
 npm run bake       # re-save public/baked/*.pombake after changing a generator or a bake
 ```

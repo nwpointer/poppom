@@ -23,6 +23,8 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      # the lock file was written on macOS and lacks rollup's Linux binary (npm optional-dependency bug)
+      - run: npm install --no-save "@rollup/rollup-linux-x64-gnu@$(node -p "require('rollup/package.json').version")"
       - run: npm run bake          # the lab's pre-baked textures are not in the repository
       - run: npm run build:lab
         env:

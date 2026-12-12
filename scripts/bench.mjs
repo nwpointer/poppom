@@ -6,7 +6,7 @@
 //                 [--cone-steps 24] [--cone-eps 0.04] [--motion 0.02]   (cone step limit; bump height the cone bake
 //                 ignores; metres of camera travel per frame for @temporal modes)
 //                 a mode id may carry OPT switches for the optimised variants, e.g. maxmip-opt@plane+patch or
-//                 cone-opt@tol (see OPT in src/pom.js); plain ids use the defaults. Compare variants within ONE run: runs differ.
+//                 cone-opt@tol (see OPT in lab/pom.js); plain ids use the defaults. Compare variants within ONE run: runs differ.
 //                 [--textures cobble,hard] (built-in procedurals; default both)
 //                 [--scene horizon|orbit] [--tiles 64] [--gt-segs <per tile, default = height res>] [--shots <dir>]
 // horizon (default) = stress scene: a tiles x tiles plane filling the frame out to the horizon, ground-truth mesh at

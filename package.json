@@ -1,21 +1,56 @@
 {
-  "name": "pompom-lab",
-  "private": true,
+  "name": "poppom",
   "version": "0.1.0",
+  "description": "Parallax occlusion mapping for three.js WebGPU / TSL: cone-stepped relief with self-shadowing, as a drop-in material.",
   "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "three",
+    "threejs",
+    "webgpu",
+    "tsl",
+    "parallax",
+    "parallax-occlusion-mapping",
+    "pom",
+    "react-three-fiber"
+  ],
+  "main": "./dist/poppom.js",
+  "module": "./dist/poppom.js",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./dist/poppom.js"
+    },
+    "./core": {
+      "import": "./src/bakeCore.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "sideEffects": false,
   "scripts": {
     "dev": "vite",
-    "build": "vite build",
-    "preview": "vite preview",
-    "test:cpu": "node src/test-cpu.js",
-    "bench": "node scripts/bench.mjs"
+    "build": "BUILD=lib vite build",
+    "build:lab": "vite build",
+    "prepack": "npm run build",
+    "test:cpu": "node lab/test-cpu.js",
+    "bench": "node scripts/bench.mjs",
+    "bake": "node scripts/bake.mjs"
   },
-  "dependencies": {
-    "lil-gui": "^0.20.0",
-    "three": "^0.187.0"
+  "peerDependencies": {
+    "three": ">=0.180.0"
   },
   "devDependencies": {
+    "@react-three/drei": "^10.7.9",
+    "@react-three/fiber": "^9.8.2",
+    "lil-gui": "^0.20.0",
     "puppeteer-core": "^26.1.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "three": "^0.187.0",
     "vite": "^7.0.0"
   }
 }

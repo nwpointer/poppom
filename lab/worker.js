@@ -1,31 +1,61 @@
 // Heavy CPU preprocessing off the main thread: quantise heights to half, max pyramid, cone map, directional cache.
-import { buildPyramid, buildCone, buildRelaxedCones, bakeCache, bakeStartCache, buildHorizon } from './cpuAccel.js';
+import { buildPyramid, buildCone, buildRelaxedCones, bakeCache, bakeStartCache, buildHorizon, heightLods, coneEnc8, coneRadiusAt } from './cpuAccel.js';
 import { toHalf, fromHalf } from './halfFloat.js';
+import RowWorker from './rowWorker.js?worker';
+
+// The cone map and the horizon map are the slow bakes and every row is independent, so large ones are split into
+// bands over a pool of helper workers (as many as the machine has cores, up to 8). Falls back to baking here.
+let pool = null, nextJob = 1;
+const jobs = new Map();
+function getPool() {
+  if (pool) return pool;
+  pool = [];
+  try {
+    const n = Math.max(1, Math.min(8, (self.navigator?.hardwareConcurrency || 4) - 1));
+    for (let k = 0; k < n; k++) {
+      const w = new RowWorker();
+      w.onmessage = (e) => { jobs.get(e.data.id)(e.data); jobs.delete(e.data.id); };
+      pool.push(w);
+    }
+  } catch { pool = []; }
+  return pool;
+}
+function bands(msg, N) {                                   // -> one result per band, in row order
+  const ws = getPool(), n = ws.length;
+  return Promise.all(ws.map((w, k) => new Promise((res) => {
+    const id = nextJob++; jobs.set(id, res);
+    w.postMessage({ ...msg, id, N, j0: Math.floor((k * N) / n), j1: Math.floor(((k + 1) * N) / n) });
+  })));
+}
+const join = (parts, Type) => { const out = new Type(parts.reduce((n, p) => n + p.length, 0)); let o = 0; for (const p of parts) { out.set(p, o); o += p.length; } return out; };
+async function coneOf(h, N, R, eps, onProgress) {
+  if (N < 512 || !getPool().length) return buildCone(h, N, R, onProgress, eps);
+  const parts = await bands({ kind: 'cone', h, R, eps }, N);
+  const cone = join(parts.map((p) => p.cone), Float32Array);
+  if (eps > 0) cone.eps = join(parts.map((p) => p.eps), Float32Array);
+  return cone;
+}
+async function horizonOf(h, N, reach) {
+  if (N < 512 || !getPool().length) return buildHorizon(h, N, reach);
+  const parts = await bands({ kind: 'horizon', h, reach }, N);
+  return { a: join(parts.map((p) => p.a), Uint8Array), b: join(parts.map((p) => p.b), Uint8Array) };
+}
 
 let state = null;
 const progress = (task) => (value) => self.postMessage({ type: 'progress', task, value });
 
-self.onmessage = (e) => {
+self.onmessage = async (e) => {
   const m = e.data;
   if (m.task === 'accel') {
-    const { N, h, coneRadius, relaxed, coneEps = 0.04 } = m;
-    const hHalf = new Uint16Array(N * N), hq = new Float32Array(N * N);
+    const { N, h, coneRadius, relaxed, coneEps = 0.04, horizonReach = N / 4 } = m;
     // The GPU samples the half-float texture, so every acceleration structure is built from the quantised values.
-    for (let i = 0; i < N * N; i++) { const q = toHalf(h[i]); hHalf[i] = q; hq[i] = fromHalf(q); }
     const t0 = performance.now();
-    // Height LOD chain for the optimised tracers: level k is the 2x2 box-filtered height field at N >> k, quantised
-    // like the GPU sees it, with ITS OWN max pyramid, patch coefficients and cone map (a coarser field needs bounds
-    // built from the coarser field). Level 0 comes first in every buffer, so level-0-only code is unaffected.
-    const lodMax = Math.max(0, Math.log2(N) - 4);                     // coarsest level is 16 x 16
-    const hs = [hq], halfs = [hHalf];
-    for (let k = 1; k <= lodMax; k++) {
-      const P = N >> (k - 1), M = N >> k, a = hs[k - 1], b = new Float32Array(M * M), bh = new Uint16Array(M * M);
-      for (let j = 0; j < M; j++) for (let i = 0; i < M; i++) {
-        const q = toHalf(0.25 * (a[2 * j * P + 2 * i] + a[2 * j * P + 2 * i + 1] + a[(2 * j + 1) * P + 2 * i] + a[(2 * j + 1) * P + 2 * i + 1]));
-        bh[j * M + i] = q; b[j * M + i] = fromHalf(q);
-      }
-      hs.push(b); halfs.push(bh);
-    }
+    // Height LOD chain for the optimised tracers (heightLods), each level with ITS OWN max pyramid, patch
+    // coefficients and cone map (a coarser field needs bounds built from the coarser field). Level 0 comes first in
+    // every buffer, so level-0-only code is unaffected.
+    const { hs, halfs, lodMax } = heightLods(h, N, toHalf, fromHalf), hq = hs[0], hHalf = halfs[0];
+    // m.pre = a saved bake (public/baked): the cone maps of the large levels and the horizon map, already encoded
+    const pre = m.pre || null;
     const pyrs = hs.map((hk, k) => buildPyramid(hk, N >> k));
     const pyr = new Float32Array(pyrs.reduce((n, a) => n + a.length, 0));
     let po = 0; for (const a of pyrs) { pyr.set(a, po); po += a.length; }
@@ -40,11 +70,19 @@ self.onmessage = (e) => {
       }
     });
     // packed height + cone ratio per level = the mip chain of the cone texture
-    const enc8 = (c) => Math.floor(255 * Math.sqrt(Math.min(c, 16) / 16));
+    const enc8 = coneEnc8;
     const cone8FMips = [];                     // 8-bit height + noise-tolerant cone (bumps below coneEps ignored)
+    const horJob = pre ? Promise.resolve({ a: pre.horA.slice(), b: pre.horB.slice() })   /* copies: they are handed on as separate buffers */ : horizonOf(hq, N, horizonReach);   // started first: runs alongside the cone bands
+    const cones = await Promise.all(hs.map((hk, k) => (pre?.cone[k] ? null : coneOf(hk, N >> k, coneRadiusAt(coneRadius, N >> k), coneEps, k === 0 ? progress('cone') : null))));
     const coneMips = hs.map((hk, k) => {
       const M = N >> k;
-      const cone = buildCone(hk, M, Math.max(2, Math.min(coneRadius, M >> 2)), k === 0 ? progress('cone') : null, coneEps);
+      if (pre?.cone[k]) {                                  // saved: cone as half floats, noise-tolerant cone as its 8-bit code
+        const f8 = new Uint8Array(M * M * 2), rg = new Uint16Array(M * M * 2), ch = pre.cone[k], ce = pre.eps[k];
+        for (let i = 0; i < M * M; i++) { f8[2 * i] = Math.round(hk[i] * 255); f8[2 * i + 1] = ce[i]; rg[2 * i] = halfs[k][i]; rg[2 * i + 1] = ch[i]; }
+        cone8FMips.push(f8);
+        return rg;
+      }
+      const cone = cones[k];
       const f8 = new Uint8Array(M * M * 2);
       for (let i = 0; i < M * M; i++) { f8[2 * i] = Math.round(hk[i] * 255); f8[2 * i + 1] = enc8(cone.eps[i]); }
       cone8FMips.push(f8);
@@ -72,7 +110,7 @@ self.onmessage = (e) => {
       }
       return b;
     });
-    const tHor = performance.now(), hor = buildHorizon(hq, N), horMs = performance.now() - tHor;
+    const tHor = performance.now(), hor = await horJob, horMs = performance.now() - tHor;
     state = { N, hq, pyr: pyrs[0] };
     self.postMessage({ type: 'done', id: m.id, task: 'accel', ms: performance.now() - t0, pyr, coneMips, cone8Mips, cone8FMips, relMips, relMs, hHalf, patch, lodMax, horA: hor.a, horB: hor.b, horMs },
       [hor.a.buffer, hor.b.buffer, pyr.buffer, hHalf.buffer, patch.buffer, ...coneMips.map((c) => c.buffer), ...(relMips || []).map((c) => c.buffer), ...cone8Mips.map((c) => c.buffer), ...cone8FMips.map((c) => c.buffer)]);

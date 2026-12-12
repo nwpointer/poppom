@@ -1,6 +1,7 @@
 // TSL implementation of all intersection methods + shared shading. One material per mode so each compiled shader
 // carries only its own code (keeps register pressure / incremental-cost measurements honest).
 import * as THREE from 'three/webgpu';
+import { ATLAS6, ATLASCYL } from './procedural.js';
 import {
   Fn, float, int, uint, bool, vec2, vec3, vec4, uvec2, ivec2, uniform, texture, storage, attribute, cross,
   positionWorld, positionLocal, cameraPosition,
@@ -43,6 +44,9 @@ export const U = {
   // their vertices morph to the level k+1 grid over the last (1 - cdMorph) of that range. cdPx = target quad size in
   // pixels (CPU side). Hybrids draw the mesh within hybR metres (horizontal) of the camera and POM beyond, with the
   // switch dithered over the last hybBand metres.
+  terrR: uniform(20),   // terrain option: distance (m) within which the ray follows the terrain exactly (main.js: where the depth is terrPx pixels)
+  terrPx: uniform(8),
+  cdCamY: uniform(1),   // camera height above the ground under it (LOD distance = horizontal distance + this)
   cdR0: uniform(2), cdMorph: uniform(0.75), cdPx: uniform(2), hybR: uniform(3), hybBand: uniform(0.5),
   bandLo: uniform(0), bandHi: uniform(1e9),   // OPT.band: only ground this far (m, horizontal) from the camera is drawn
   histSnap: uniform(0.1),       // temporal: lookups this close (pixels) to a history texel centre read it alone
@@ -68,6 +72,10 @@ export const U = {
   // metres that keeps the texture still under the centre of view, and the dome's axis in world space
   orbRot: uniform(new THREE.Matrix3()), orbRotT: uniform(new THREE.Matrix3()), orbOff: uniform(new THREE.Vector2()), orbAxis: uniform(new THREE.Vector3(0, 1, 0)),
   seamHeight: uniform(1),            // sphere wrap: 1 = height-based blend across face boundaries, 0 = linear cross-fade
+  tile: uniform(1),                  // width of one cube / sphere face or cylinder band (m); the texture period unless atlasOn
+  atlasOn: uniform(0),               // 1 = six-face texture (cobble6): every cube / cube-sphere face reads its own cell
+  cylOn: uniform(0),                 // 1 = cylinder texture (cobbleCyl): side and caps read their own parts of it
+  edgeRound: uniform(0.1),           // cube with continuous edges: rounding radius of its edges and corners (m)
   seamBand: uniform(0.15),          // sphere wrap: share of a cube-sphere face (towards its edge) over which neighbours blend in
   lodBias: uniform(0),           // height LOD for 4b/5b: level = floor(log2(texels per pixel) + bias)
   iterScale: uniform(64),
@@ -179,8 +187,13 @@ function makeShared(res, curved = false) {
     }
     const Hh = normalize(L.add(V));
     const spec = pow(max(dot(n, Hh), 0), 48).mul(0.25).mul(ndl);
-    const hemi = n.y.mul(0.5).add(0.5);
-    return alb.mul(vec3(1.0, 0.95, 0.85).mul(ndl).mul(2.2).add(vec3(0.25, 0.3, 0.4).mul(hemi))).add(spec);
+    // share of sky light: linear for normals facing up, squared below the horizontal, so that a normal tilted a
+    // little away from straight down (the bevel round a stone on an underside) picks up almost no sky yet and does
+    // not show as a pale ring round the stone's bounce-lit top
+    const up = n.y.mul(0.5).add(0.5), hemi = select(n.y.lessThan(0), up.mul(up).mul(2), up);
+    // ambient: sky light from above fading to a dim warm bounce from below (not to black, or everything facing down
+    // on the underside of a shape, the tops of its stones first, would come out as black holes)
+    return alb.mul(vec3(1.0, 0.95, 0.85).mul(ndl).mul(2.2).add(mix(vec3(0.1, 0.095, 0.085), vec3(0.25, 0.3, 0.4), hemi))).add(spec);
   };
 
   const binary = (uv0, s, lo, hi, n, depth = (t) => t) => {
@@ -675,18 +688,23 @@ function surfaceFrame(surf) {
 // mapping simply continued past its edge. Weights depend only on the direction of p: 1 for the face the point lies
 // under, rising from 0 to 1 for a neighbour over the last U.seamBand of the way to the boundary; equal at the
 // boundary itself, so the result is continuous everywhere. Returns the three candidate faces (one per axis).
+// Six-face texture: where face (axis, sign) starts in the texture, in metres. Zero for an ordinary tile.
+// axis 0 = x faces, 1 = z faces, 2 = y faces (the order of CUBE_FACES).
+const faceOff = (axis, s) => select(s.greaterThan(0), vec2(...ATLAS6.off[axis * 2]), vec2(...ATLAS6.off[axis * 2 + 1])).mul(U.tile).mul(U.atlasOn);
+// The same for the cylinder texture (cobbleCyl): part 0 = side band, 1 = cap (top or bottom by the sign).
+const cylOff = (part, s) => (part === 0 ? vec2(...ATLASCYL.side) : select(s.greaterThan(0), vec2(...ATLASCYL.top), vec2(...ATLASCYL.bottom))).mul(U.tile).mul(U.cylOn);
 function sphereAxes(p) {
-  const tile = float(1).div(U.uvScale);
+  const tile = U.tile;
   const sg = (v) => select(v.greaterThanEqual(0), float(1), float(-1));
   const sx = sg(p.x), sy = sg(p.y), sz = sg(p.z), a = abs(p), m = max(max(a.x, a.y), max(a.z, 1e-6));
   const N = normalize(p);
   const raw = [a.x, a.y, a.z].map((v) => smoothstep(float(1).sub(max(U.seamBand, 1e-4)), 1, v.div(m)).toVar());
   const sum = raw[0].add(raw[1]).add(raw[2]);
-  const mk = (pn, Tf, Bf, w) => {
+  const mk = (pn, Tf, Bf, w, off) => {
     const q = (v) => atan(v.div(max(pn, 1e-6))).mul(2 / Math.PI).add(0.5).mul(tile);
-    return { w: w.div(sum).toVar(), uv: vec2(q(dot(p, Tf)), q(dot(p, Bf))).mul(U.uvScale).add(U.uvOffset), Tf, N };
+    return { w: w.div(sum).toVar(), uv: vec2(q(dot(p, Tf)), q(dot(p, Bf))).add(off).mul(U.uvScale).add(U.uvOffset), Tf, N };
   };
-  return [mk(a.x, vec3(0, 0, sx.negate()), vec3(0, 1, 0), raw[0]), mk(a.y, vec3(1, 0, 0), vec3(0, 0, sy.negate()), raw[1]), mk(a.z, vec3(sz, 0, 0), vec3(0, 1, 0), raw[2])];
+  return [mk(a.x, vec3(0, 0, sx.negate()), vec3(0, 1, 0), raw[0], faceOff(0, sx)), mk(a.y, vec3(1, 0, 0), vec3(0, 0, sy.negate()), raw[1], faceOff(2, sy)), mk(a.z, vec3(sz, 0, 0), vec3(0, 1, 0), raw[2], faceOff(1, sz))];
 }
 // Blend weights per face. Linear (U.seamHeight = 0): the direction weights themselves, so heights cross-fade and
 // stones smear inside the band. Height-based (1, default): each face scores height + 1.1 x weight and only faces
@@ -723,15 +741,15 @@ function sphereDom(p, local = false) {
     // is seamless. Stretch is 1 along meridians and angle / sin(angle) around them: 1 at the top, 1.57 at the
     // equator, unbounded at the bottom pole of the globe (the one bad spot, a pinch).
     const N = normalize(p), sn = max(length(N.xz), 1e-5), th = atan(sn, N.y), k = th.div(sn);   // k = angle / sin
-    const c = N.x.div(sn), sphi = N.z.div(sn), R = float(2 / Math.PI).div(U.uvScale);
+    const c = N.x.div(sn), sphi = N.z.div(sn), R = U.tile.mul(2 / Math.PI);
     const eT = vec3(N.y.mul(c), sn.negate(), N.y.mul(sphi)), eP = vec3(sphi.negate(), 0, c);
-    let uvM = vec2(R.mul(th).mul(c), R.mul(th).mul(sphi).negate()).add(float(0.5).div(U.uvScale));
+    let uvM = vec2(R.mul(th).mul(c), R.mul(th).mul(sphi).negate()).add(U.tile.mul(0.5));
     if (ORB) uvM = uvM.add(U.orbOff);
     return { uv: uvM.mul(U.uvScale).add(U.uvOffset), N: back(N),
       Gu: back(eT.mul(c).sub(eP.mul(k.mul(sphi)))), Gv: back(eT.mul(sphi).add(eP.mul(k.mul(c))).negate()),
       edge: float(0), single: bool(true), rate: clamp(k, 1, 4) };
   }
-  const tile = float(1).div(U.uvScale);
+  const tile = U.tile;
   const sg = (v) => select(v.greaterThanEqual(0), float(1), float(-1));
   const sx = sg(p.x), sy = sg(p.y), sz = sg(p.z), a = abs(p);
   const isX = a.x.greaterThanEqual(a.y).and(a.x.greaterThanEqual(a.z)), isY = a.y.greaterThanEqual(a.z);
@@ -745,7 +763,7 @@ function sphereDom(p, local = false) {
   const N = normalize(p), ta = dot(p, Tf).div(hi), tb = dot(p, Bf).div(hi), ql = length(p).div(hi);
   const eu = Tf.sub(N.mul(dot(Tf, N))).mul(ta.mul(ta).add(1).div(ql)), ev = Bf.sub(N.mul(dot(Bf, N))).mul(tb.mul(tb).add(1).div(ql));
   const det = max(dot(N, cross(eu, ev)), 1e-4);
-  return { uv: vec2(q(dot(p, Tf)), q(dot(p, Bf))).mul(U.uvScale).add(U.uvOffset), Tf, N, Gu: cross(ev, N).div(det), Gv: cross(N, eu).div(det),
+  return { uv: vec2(q(dot(p, Tf)), q(dot(p, Bf))).add(pick(faceOff(0, sx), faceOff(2, sy), faceOff(1, sz))).mul(U.uvScale).add(U.uvOffset), Tf, N, Gu: cross(ev, N).div(det), Gv: cross(N, eu).div(det),
     edge: mid.div(hi), rate: float(1.45),
     single: mid.div(hi).lessThanEqual(float(1).sub(max(U.seamBand, 1e-4))) };
 }
@@ -770,35 +788,71 @@ function sphereShade(res, shade, p, uvDx, uvDy, V) {
   });
   return c;
 }
+const SHELL = (wrap) => wrap === 'cube' || wrap === 'cylinder';   // traced as one shell around the rounded shape
 function wrapFaces(kind, p) {
-  const tile = float(1).div(U.uvScale), hs = tile.mul(0.5);
+  const tile = U.tile, hs = tile.mul(0.5);
   const sg = (v) => select(v.greaterThanEqual(0), float(1), float(-1));
   if (kind === 'cube') {
-    const sx = sg(p.x), sy = sg(p.y), sz = sg(p.z);
+    // One shell around a ROUNDED cube (edges and corners of radius edgeRound): depth is measured along the rounded
+    // surface's normal and the texture is read at the surface point above p, on the face that point belongs to.
+    // Stones then bend around an edge instead of creasing at 90 degrees, and where the texture's borders agree
+    // (cobble4) they run on from face to face. exit = depth below the real (sharp) cube the pixel is drawn on.
+    const r = min(U.edgeRound, hs.mul(0.9)), core = hs.sub(r), a = abs(p), q = a.sub(core).toVar(), qp = max(q, 0).toVar(), lq = length(qp).toVar();
+    const depth = lq.add(min(max(q.x, max(q.y, q.z)), 0)).sub(r).negate().toVar();
+    const axis = (v) => select(v.x.greaterThanEqual(max(v.y, v.z)), vec3(1, 0, 0), select(v.z.greaterThanEqual(v.y), vec3(0, 0, 1), vec3(0, 1, 0)));
+    const sgn = vec3(sg(p.x), sg(p.y), sg(p.z)).toVar();
+    const N = select(lq.greaterThan(1e-5), qp.div(max(lq, 1e-5)), axis(a)).mul(sgn).toVar();
+    // Where the surface point above p reads the texture: a face's texture has to run right up to the middle of the
+    // rounded edge (45 degrees round it) and to the middle of the rounded corner, or the stones along the tile's
+    // border would never be reached. So the part round the bend is stretched from r sin(angle) to r tan(angle):
+    // lateral = core + r * n_lateral / n_dominant, which is half a tile exactly where two faces meet.
+    const nA = abs(N).toVar(), nMax = max(nA.x, max(nA.y, nA.z));
+    const pf = min(a, core).add(nA.div(nMax).mul(r)).mul(sgn).toVar(), dom = axis(nA).toVar();
+    const exit = hs.sub(max(a.x, max(a.y, a.z)));
+    // texture distance per metre travelled sideways, at most: 1 on the flats; round a bend the stretch above
+    // (1 / n_dominant^2) times the shrinking radius below the surface
+    const rate = select(lq.greaterThan(1e-5), float(1).div(nMax.mul(nMax)).mul(r.div(max(r.sub(max(depth, 0)), r.mul(0.25)))), float(1));
+    const fr = (T0) => { const T = normalize(T0.sub(N.mul(dot(T0, N)))).toVar(); return { N, T, B: cross(N, T), rate }; };
     return [
-      { depth: hs.sub(abs(p.x)), uv: vec2(sx.negate().mul(p.z).add(hs), p.y.add(hs)), N: vec3(sx, 0, 0), T: vec3(0, 0, sx.negate()), B: vec3(0, 1, 0) },
-      { depth: hs.sub(abs(p.z)), uv: vec2(sz.mul(p.x).add(hs), p.y.add(hs)), N: vec3(0, 0, sz), T: vec3(sz, 0, 0), B: vec3(0, 1, 0) },
-      { depth: hs.sub(abs(p.y)), uv: vec2(p.x.add(hs), sy.negate().mul(p.z).add(hs)), N: vec3(0, sy, 0), T: vec3(1, 0, 0), B: vec3(0, 0, sy.negate()) },
+      { depth, exit, pick: dom.x.greaterThan(0.5), uv: vec2(sgn.x.negate().mul(pf.z).add(hs), pf.y.add(hs)).add(faceOff(0, sgn.x)), ...fr(vec3(0, 0, sgn.x.negate())) },
+      { depth, exit, pick: dom.z.greaterThan(0.5), uv: vec2(sgn.z.mul(pf.x).add(hs), pf.y.add(hs)).add(faceOff(1, sgn.z)), ...fr(vec3(sgn.z, 0, 0)) },
+      { depth, exit, pick: dom.y.greaterThan(0.5), uv: vec2(pf.x.add(hs), sgn.y.negate().mul(pf.z).add(hs)).add(faceOff(2, sgn.y)), ...fr(vec3(1, 0, 0)) },
     ];
   }
   if (kind === 'sphere') {
     // one radial shell whose height is blended across the cube-sphere face boundaries (see sphereAxes)
     return [{ depth: tile.mul(2 / Math.PI).sub(length(p)), h: (res) => sphereHeight(res, p) }];
   }
-  const r = tile.div(Math.PI), rad = max(length(p.xz), 1e-6), n = p.xz.div(rad), sy = sg(p.y);
+  // Cylinder: the same idea as the cube, one shell around a cylinder whose top and bottom rims are rounded
+  // (radius edgeRound). In the (distance from the axis, |y|) half-plane that is a rounded rectangle: depth along
+  // its normal, texture read at the surface point above p, from the side or the cap that point belongs to, with the
+  // part round the bend stretched so the side's texture runs to the middle of the rim and the cap's to its edge.
+  const R = tile.div(Math.PI), r = min(U.edgeRound, min(R, hs).mul(0.9));
+  const rad = max(length(p.xz), 1e-6), dir = p.xz.div(rad).toVar(), sy = sg(p.y);
+  const a = vec2(rad, abs(p.y)), core = vec2(R.sub(r), hs.sub(r)), q = a.sub(core).toVar(), qp = max(q, 0).toVar(), lq = length(qp).toVar();
+  const depth = lq.add(min(max(q.x, q.y), 0)).sub(r).negate().toVar();
+  const n2 = select(lq.greaterThan(1e-5), qp.div(max(lq, 1e-5)), select(q.x.greaterThanEqual(q.y), vec2(1, 0), vec2(0, 1))).toVar();
+  const pf = min(a, core).add(n2.div(max(n2.x, n2.y)).mul(r)).toVar();      // (distance from the axis, |y|) of the texture point
+  const side = n2.x.greaterThanEqual(n2.y);
+  const N = vec3(dir.x.mul(n2.x), sy.mul(n2.y), dir.y.mul(n2.x)).toVar();
+  const exit = min(R.sub(rad), hs.sub(a.y));
+  const nM = max(n2.x, n2.y);
+  const rate = select(lq.greaterThan(1e-5), float(1).div(nM.mul(nM)).mul(r.div(max(r.sub(max(depth, 0)), r.mul(0.25)))), float(1)).mul(1.25);   // 1.25: the side's smaller radius below the surface
+  const fr = (T0) => { const T = normalize(T0.sub(N.mul(dot(T0, N)))).toVar(); return { N, T, B: cross(N, T), rate }; };
   return [
-    { depth: r.sub(rad), uv: vec2(atan(p.z, p.x).div(-2 * Math.PI).mul(2).mul(tile), p.y.add(hs)), N: vec3(n.x, 0, n.y), T: vec3(n.y, 0, n.x.negate()), B: vec3(0, 1, 0) },
-    { depth: hs.sub(abs(p.y)), uv: vec2(p.x.add(tile), sy.negate().mul(p.z).add(tile)), N: vec3(0, sy, 0), T: vec3(1, 0, 0), B: vec3(0, 0, sy.negate()) },
+    { depth, exit, pick: side, uv: vec2(atan(p.z, p.x).div(-2 * Math.PI).mul(2).mul(tile), sy.mul(pf.y).add(hs)).add(cylOff(0, sy)), ...fr(vec3(dir.y, 0, dir.x.negate())) },
+    { depth, exit, pick: side.not(), uv: vec2(dir.x.mul(pf.x).add(tile), sy.negate().mul(dir.y).mul(pf.x).add(tile)).add(cylOff(1, sy)), ...fr(vec3(1, 0, 0)) },
   ];
 }
 // g = the worst face's (depth / S + h - 1): >= 0 solid. face = index of that face, minDepth < 0 = outside the shape.
 function wrapEval(kind, res, p, S) {
   const faces = wrapFaces(kind, p);
   const g = float(1e9).toVar(), face = float(0).toVar(), minDepth = float(1e9).toVar();
+  // cube: one shell, read from the single face a point belongs to (f.pick)
   faces.forEach((f, i) => {
     const d = f.depth.toVar();
-    minDepth.assign(min(minDepth, d));
-    If(d.lessThan(S), () => {                       // deeper than the displacement range = solid for this face, no tap
+    minDepth.assign(min(minDepth, f.exit || d));
+    If(f.pick ? d.lessThan(S).and(f.pick) : d.lessThan(S), () => {
       const gf = d.div(S).add(f.h ? f.h(res) : texture(res.heightTex).sample(f.uv.mul(U.uvScale).add(U.uvOffset)).level(float(0)).x).sub(1);
       If(gf.lessThan(g), () => { g.assign(gf); face.assign(i); });
     });
@@ -816,7 +870,7 @@ function pomFragment(modeId, debug, res, surf, sil, wrap = null) {
   const curved = (!!sil || wrap === 'sphere') && surf === 'mesh' && CURVED_OK.has(modeId);
   const { shade, tracers, reference } = makeShared(res, curved);
   // H1 / H2: the plane traces as 4b / 4c but gives up the pixels whose hit is inside the mesh radius
-  const hyb = surf === 'plane' && (modeId === 'hybrid' || modeId === 'hybrid-far');
+  const hyb = (surf === 'plane' || SHADE.terrain) && (modeId === 'hybrid' || modeId === 'hybrid-far');
   if (modeId === 'hybrid') modeId = 'cone-opt';
   if (modeId === 'hybrid-far') modeId = 'cone-far';
   const trace = tracers[modeId];
@@ -883,9 +937,13 @@ function pomFragment(modeId, debug, res, surf, sil, wrap = null) {
     const dBand = OPT.band ? length(wp.xz.sub(cameraPosition.xz)).toVar() : null;
     const inBand = OPT.band ? dBand.greaterThanEqual(U.bandLo).and(dBand.lessThan(U.bandHi)) : null;
     const traceIt = OPT.band ? traceIt0.and(inBand) : traceIt0;
+    const shellExact = SHELL(wrap) && SHADE.terrTrace;   // rounded cube / cylinder marched exactly: the method's own trace is not needed
     const terrOn = SHADE.terrain && SHADE.terrTrace && surf === 'mesh' && !!trace;   // the terrain march below replaces the method's own trace
-    if (trace && !terrOn) {
-      If(traceIt, () => {
+    // ... but only where it can matter: within terrR of the camera (the displacement depth is still several pixels
+    // there). Beyond it the method's own trace runs. The switch is dithered over the last 15% of the radius.
+    const terrNear = terrOn ? length(cameraPosition.sub(wp)).lessThan(U.terrR.mul(float(0.85).add(fract(fract(screenCoordinate.x.mul(0.06711056).add(screenCoordinate.y.mul(0.00583715))).mul(52.9829189)).mul(0.15)))).toVar() : null;
+    if (trace) {
+      If(shellExact ? bool(false) : terrOn ? traceIt.and(terrNear.not()) : traceIt, () => {
         // height LOD for the optimised tracers: the mip whose texels are about one pixel wide
         const fpLod = OPT.lodMinor ? max(min(length(uvDx), length(uvDy)), 1e-9) : footprint;
         const lodF = clamp(floor(log2(max(fpLod.mul(res.N), 1)).add(U.lodBias).add(farQ.mul(U.farLod))), 0, res.lodMax);
@@ -899,8 +957,10 @@ function pomFragment(modeId, debug, res, surf, sil, wrap = null) {
       // The trace above found where the ray goes under THIS face's surface. If a neighbouring face's height field
       // has carved that point away, keep going: a linear march (steps of a third of the displacement depth) + 5
       // binary taps against all faces, then shade with the face whose surface was actually reached.
-      const S = max(U.scale.mul(fade), 1e-6), D = V.negate(), wp0 = wp;
-      const dist = tHit.mul(S).div(max(dot(V, fr.N), 0.04)).toVar();
+      // (the rounded cube's shape does not shrink when the parallax fades out head-on or far away, so it is always
+      // traced at full depth: a faded depth would make the steps too short to cross the air round its edges)
+      const Sf = max(U.scale.mul(fade), 1e-6), S = SHELL(wrap) ? U.scale : Sf, D = V.negate(), wp0 = wp;
+      const dist = tHit.mul(Sf).div(max(dot(V, fr.N), 0.04)).toVar();
       const gone = float(0).toVar(), wface = float(-1).toVar(), found = float(0).toVar();
       const fT = vec3(fr.T).toVar(), fB = vec3(fr.B).toVar(), fN = vec3(fr.N).toVar();
       if (wrap === 'sphere') If(fade.greaterThan(0.002), () => {
@@ -910,7 +970,7 @@ function pomFragment(modeId, debug, res, surf, sil, wrap = null) {
         // (texture uv, depth), so the cone map still applies: a step is safe while depth gained + uv travelled /
         // cone ratio stays under the gap to the surface. uv per metre is at most 1.45 x (cube-sphere stretch) x
         // R / radius. Inside a seam blend band the cone is not valid: fixed steps of a third of the depth there.
-        const Rs = float(2 / Math.PI).div(U.uvScale), lo = float(0).toVar();
+        const Rs = U.tile.mul(2 / Math.PI), lo = float(0).toVar();
         // Facing the camera the per-face trace is nearly right, so its hit is only corrected against the true shell:
         // a Newton-like step along the ray towards the surface (back if the hit is inside the stone, on if it is
         // short of it), growing until the surface is bracketed, then 4 binary taps. Towards the outline (and where
@@ -973,25 +1033,79 @@ function pomFragment(modeId, debug, res, surf, sil, wrap = null) {
         if (SPH_DOME) { const pe = wp0.add(D.mul(dist)); If((ORB ? dot(pe, U.orbAxis) : pe.y).lessThan(0), () => { gone.assign(1); }); }
         tHit.assign(dist.mul(max(dot(V, fr.N), 0.04)).div(S));
       });
-      else If(fade.greaterThan(0.002), () => {
+      else if (SHELL(wrap) && SHADE.terrTrace) {
+        // "Follow surface exactly" on a rounded cube / cylinder: cone-step the ray through the true rounded shell
+        // from where it enters, instead of the per-face trace plus fixed steps (which shows as layers on stones
+        // round a bend, where the per-face trace is wrong and the fixed steps are a third of the depth). A point of
+        // the shell maps to (texture point, depth), so the cone map applies as on the sphere: a step is safe while
+        // depth gained + texture distance travelled / cone ratio stays under the gap to the surface. In the air
+        // between the sharp shape and the shell the ray also strides by its clearance.
+        const lo = float(0).toVar();
+        const at = (dd) => {
+          const p = wp0.add(D.mul(dd)).toVar(), fs = wrapFaces(wrap, p), uvm = vec2(0).toVar();
+          fs.forEach((f) => { If(f.pick, () => { uvm.assign(f.uv); }); });
+          return { f: fs[0], hc: texture(res.coneTex).sample(uvm.mul(U.uvScale).add(U.uvOffset)).level(float(0)) };
+        };
+        dist.assign(0);
+        Loop(MAXCONE, ({ i }) => {
+          If(float(i).greaterThanEqual(U.coneSteps.mul(2)), () => { Break(); });
+          const a = at(dist), d = a.f.depth;
+          If(a.f.exit.lessThan(S.mul(-0.002)), () => { gone.assign(1); Break(); });
+          const gap = float(1).sub(a.hc.x).sub(d.div(S));
+          iters.addAssign(1);
+          If(gap.lessThanEqual(0), () => { found.assign(1); Break(); });
+          const dn = dot(D, a.f.N);
+          const rT = max(dn.negate(), 0).div(S), rUV = sqrt(max(float(1).sub(dn.mul(dn)), 0)).mul(a.f.rate).mul(U.uvScale);
+          const stepM = max(max(gap.div(rT.add(rUV.div(max(a.hc.y.mul(U.relax), 1e-3)))), S.mul(0.02)), d.negate());
+          lo.assign(dist); dist.addAssign(stepM);
+        });
+        If(found.greaterThan(0.5), () => {
+          const hi = dist.toVar();
+          Loop(6, () => {
+            const mid = lo.add(hi).mul(0.5), a = at(mid);
+            If(a.f.depth.div(S).add(a.hc.x).sub(1).greaterThanEqual(0), () => { hi.assign(mid); }).Else(() => { lo.assign(mid); });
+          });
+          dist.assign(hi);
+        }).ElseIf(gone.lessThan(0.5), () => { gone.assign(1); });
+        tHit.assign(dist.mul(max(dot(V, fr.N), 0.04)).div(S));
+        const pe = wp0.add(D.mul(dist)).toVar();
+        wrapFaces(wrap, pe).forEach((f) => { If(f.pick, () => { hitUV.assign(f.uv.mul(U.uvScale).add(U.uvOffset)); fT.assign(f.T); fB.assign(f.B); fN.assign(f.N); }); });
+      }
+      else If(SHELL(wrap) ? bool(true) : fade.greaterThan(0.002), () => {
         if (false) {
           // inside a blend band the per-face trace above followed the wrong height field: march from the top instead
           const dom = (q) => { const f = sphereAxes(q); return max(max(f[0].w, f[1].w), f[2].w); };
           If(min(dom(wp0), dom(wp0.add(D.mul(dist)))).lessThan(0.999), () => { dist.assign(0); });
+        }
+        if (wrap === 'cube') {
+          // the per-face trace is only right while the ray stays under its own face: restart from the surface if
+          // the hit lies under a neighbour
+          const dom = (q) => { const a = abs(q); return select(a.x.greaterThanEqual(max(a.y, a.z)), float(0), select(a.z.greaterThanEqual(a.y), float(1), float(2))); };
+          If(abs(dom(wp0.add(D.mul(dist))).sub(dom(wp0.add(D.mul(S.mul(0.01)))))).greaterThan(0.5), () => { dist.assign(0); });
+        }
+        if (wrap === 'cylinder') {   // the same: side against cap
+          const dom = (q) => select(U.tile.div(Math.PI).sub(length(q.xz)).lessThan(U.tile.mul(0.5).sub(abs(q.y))), float(0), float(1));
+          If(abs(dom(wp0.add(D.mul(dist))).sub(dom(wp0.add(D.mul(S.mul(0.01)))))).greaterThan(0.5), () => { dist.assign(0); });
         }
         const st = wrapEval(wrap, res, wp0.add(D.mul(dist)), S);
         If(st.minDepth.lessThan(S.mul(-0.02)), () => { gone.assign(1); })
         .ElseIf(st.g.lessThan(-0.02), () => {
           const lo = dist.toVar(), hi = dist.toVar(), stepM = S.div(3);
           wface.assign(st.face);
-          Loop(wrap === 'sphere' ? 36 : 24, () => {   // sphere: a grazing ray's chord through the shell is longer
-            hi.assign(lo.add(stepM));
+          // cube: a ray can run a long way through the air between the sharp cube and its rounded edge (almost the
+          // whole edge when it is seen end-on), so it gets more steps, strides by its clearance from the rounded
+          // surface while in that air, and is dropped if it still finds nothing
+          const stride = float(0).toVar();
+          Loop(SHELL(wrap) ? 64 : 24, () => {
+            hi.assign(lo.add(max(stepM, stride)));
             const e = wrapEval(wrap, res, wp0.add(D.mul(hi)), S);
             iters.addAssign(1);
             If(e.minDepth.lessThan(0), () => { gone.assign(1); Break(); });
             If(e.g.greaterThanEqual(0), () => { found.assign(1); Break(); });
             lo.assign(hi); wface.assign(e.face);
+            if (SHELL(wrap)) stride.assign(e.faces[0].depth.negate());
           });
+          if (SHELL(wrap)) If(found.lessThan(0.5), () => { gone.assign(1); });
           If(found.greaterThan(0.5), () => {
             Loop(5, () => {
               const mid = lo.add(hi).mul(0.5);
@@ -1007,6 +1121,10 @@ function pomFragment(modeId, debug, res, surf, sil, wrap = null) {
           });
           tHit.assign(dist.mul(max(dot(V, fr.N), 0.04)).div(S));
         });
+        if (SHELL(wrap)) {   // always shade with the rounded shell's own frame and texture coordinates
+          const pe = wp0.add(D.mul(dist)).toVar();
+          wrapFaces(wrap, pe).forEach((f) => { If(f.pick, () => { hitUV.assign(f.uv.mul(U.uvScale).add(U.uvOffset)); fT.assign(f.T); fB.assign(f.B); fN.assign(f.N); }); });
+        }
       });
       Discard(gone.greaterThan(0.5));
       frS = { T: fT, B: fB, N: fN };
@@ -1022,6 +1140,9 @@ function pomFragment(modeId, debug, res, surf, sil, wrap = null) {
       // normal, texture uv of the ground point above it) and the cone map applies as on the sphere.
       const S = max(U.scale.mul(fade), 1e-6), D = V.negate(), wp0 = wp, cosV = dot(V, fr.N);
       const dist = float(0).toVar(), gone = float(0).toVar(), found = float(0).toVar(), lo = float(0).toVar();
+      // height LOD as in 4b: the mip whose texels are about a pixel wide. Without it a distant view reads level 0
+      // at scattered texels, which is slow (cache misses) and aliases.
+      const lodT = clamp(floor(log2(max(footprint.mul(res.N), 1)).add(U.lodBias).add(farQ.mul(U.farLod))), 0, res.lodMax).toVar();
       const at = (dd) => {
         const p = wp0.add(D.mul(dd)).toVar();
         const tr = TERR.sample(p.xz.div(U.planeHalf.mul(2)).add(0.5)).level(float(0)).toVar();
@@ -1030,12 +1151,12 @@ function pomFragment(modeId, debug, res, surf, sil, wrap = null) {
         const N = vec3(tr.y.negate(), 1, tr.z.negate()).div(W).toVar();
         const q = p.xz.add(N.xz.mul(d));                                 // the ground point above p
         const uv = vec2(q.x, q.y.negate()).mul(U.uvScale).add(U.uvOffset).toVar();
-        const hc = texture(res.coneTex).sample(uv).level(float(0)).toVar();
+        const hc = texture(res.coneTex).sample(uv).level(lodT).toVar();
         return { d, N, uv, h: hc.x, cone: hc.y, g: d.div(S).add(hc.x).sub(1), gx: tr.y };
       };
       terrGone = gone;
       const fT = vec3(fr.T).toVar(), fB = vec3(fr.B).toVar(), fN = vec3(fr.N).toVar();
-      If(fade.greaterThan(0.002), () => {
+      If(fade.greaterThan(0.002).and(terrNear), () => {
         Loop(MAXCONE, ({ i }) => {
           If(float(i).greaterThanEqual(U.coneSteps.mul(1.5)), () => { Break(); });
           const e = at(dist), dn = dot(D, e.N).toVar();
@@ -1069,8 +1190,9 @@ function pomFragment(modeId, debug, res, surf, sil, wrap = null) {
     let goneDbg = null;
     if (sil) {
       let gone = wrap ? bool(false) : fr.outside(hitUV.sub(U.uvOffset).div(U.uvScale));
-      if (curved && !terrGone) {   // (the terrain march decides for itself: terrGone)
+      if (curved) {
         let left = cK.greaterThan(0.25).and(tHit.greaterThanEqual(tEnd.sub(1e-4)));
+        if (terrNear) left = left.and(terrNear.not());   // marched pixels decide for themselves (terrGone)
         if (SHADE.terrain) {
           // The curved-ray model only knows the curvature at the entry point. On a hill's shoulder the ground looks
           // as if it falls away but flattens again a little further on, so the real ray never leaves the stones;
@@ -1115,8 +1237,8 @@ function pomFragment(modeId, debug, res, surf, sil, wrap = null) {
 
 export function buildModeMaterial(modeId, debug, res, surf = 'plane', sil = false, wrap = null, orb = false) {
   ORB = orb;
-  // dome and globe share the sphere's true-shell code with a different texture mapping
-  SPH_MAP = wrap === 'dome' || wrap === 'globe' ? 'azi' : 'cube'; SPH_DOME = wrap === 'dome';
+  // the orb's dome shares the sphere's true-shell code with a different texture mapping
+  SPH_MAP = wrap === 'dome' ? 'azi' : 'cube'; SPH_DOME = wrap === 'dome';
   if (SPH_MAP === 'azi') wrap = 'sphere';
   const mat = new THREE.MeshBasicNodeMaterial();
   if (modeId === 'cd-mesh') {
@@ -1129,20 +1251,30 @@ export function buildModeMaterial(modeId, debug, res, surf = 'plane', sil = fals
     const g = positionLocal.xz;
     const flat0 = node.xy.add(g.mul(stepM));
     const range = U.cdR0.mul(exp2(node.w));
-    const dist = length(vec3(flat0.x, 0, flat0.y).sub(cameraPosition));
+    const dist = length(vec3(flat0.sub(cameraPosition.xz), U.cdCamY));
     const m = clamp(dist.sub(range.mul(U.cdMorph)).div(range.mul(float(1).sub(U.cdMorph))), 0, 1).toVar();
     const wxz = flat0.sub(fract(g.mul(0.5)).mul(2).mul(stepM).mul(m)).toVar();
     const uvV = vec2(wxz.x, wxz.y.negate()).mul(U.uvScale).add(U.uvOffset).toVar();
     const hAt = (l) => texture(res.coneTex).sample(uvV).level(min(l, float(res.lodMax))).x;
     const h = mix(hAt(node.w), hAt(node.w.add(1)), m);
-    mat.positionNode = vec3(wxz.x, h.sub(1).mul(U.scale), wxz.y);
+    const terr = SHADE.terrain;
+    // terrain: the block follows the ground, and the stones stand along the ground's normal
+    const terrAt = (xz) => { const tr = TERR.sample(xz.div(U.planeHalf.mul(2)).add(0.5)).level(float(0)); return { y: tr.x, N: normalize(vec3(tr.y.negate(), 1, tr.z.negate())), gx: tr.y }; };
+    if (terr) { const t = terrAt(wxz); mat.positionNode = vec3(wxz.x, t.y, wxz.y).add(t.N.mul(h.sub(1).mul(U.scale))); }
+    else mat.positionNode = vec3(wxz.x, h.sub(1).mul(U.scale), wxz.y);
+    const uvVar = terr ? varying(uvV) : null;
     const lvl = varying(node.w.add(m));
     const band = OPT.band;
     mat.fragmentNode = Fn(() => {
       if (band) { const dB = length(positionWorld.xz.sub(cameraPosition.xz)); Discard(dB.lessThan(U.bandLo).or(dB.greaterThanEqual(U.bandHi))); }
       if (debug === 'errpx') return vec4(0, 0, 0, 0);        // not a POM pixel: keep it out of the accuracy readout
-      const fr = surfaceFrame('plane');
-      const uvBase = fr.uv().toVar();
+      let fr = surfaceFrame('plane');
+      const uvBase = (terr ? uvVar : fr.uv()).toVar();
+      if (terr) {
+        const q = uvBase.sub(U.uvOffset).div(U.uvScale), t = terrAt(vec2(q.x, q.y.negate()));
+        const N = t.N.toVar(), T = normalize(vec3(1, t.gx, 0)).toVar();
+        fr = { T, B: cross(N, T), N };
+      }
       const uvDx = dFdx(uvBase).toVar(), uvDy = dFdy(uvBase).toVar();
       const V = normalize(cameraPosition.sub(positionWorld)).toVar();
       const c = shade(uvBase, uvDx, uvDy, V, fr);
@@ -1155,6 +1287,23 @@ export function buildModeMaterial(modeId, debug, res, surf = 'plane', sil = fals
     if (surf === 'mesh') {
       const uvV = (ORB ? attribute('uv', 'vec2').add(U.orbOff) : attribute('uv', 'vec2')).mul(U.uvScale).add(U.uvOffset);
       if (wrap === 'sphere') mat.positionNode = Fn(() => positionLocal.add(normalize(positionLocal).mul(sphereHeight(res, positionLocal, true).sub(1).mul(U.scale))))();
+      else if (wrap === 'cube') mat.positionNode = Fn(() => {
+        // onto the rounded cube, then down along its normal by the height read there (the same shell as the POM trace)
+        const hs = U.tile.mul(0.5), r = min(U.edgeRound, hs.mul(0.9)), c = clamp(positionLocal, hs.sub(r).negate(), hs.sub(r));
+        const n = normalize(positionLocal.sub(c)).toVar(), ps = c.add(n.mul(r)).toVar();
+        const h = float(0).toVar();
+        wrapFaces('cube', ps.sub(n.mul(1e-4))).forEach((f) => { If(f.pick, () => { h.assign(hAt(f.uv.mul(U.uvScale).add(U.uvOffset))); }); });
+        return ps.add(n.mul(h.sub(1).mul(U.scale)));
+      })();
+      else if (wrap === 'cylinder') mat.positionNode = Fn(() => {   // the same, onto the cylinder with rounded rims
+        const hs = U.tile.mul(0.5), R = U.tile.div(Math.PI), r = min(U.edgeRound, min(R, hs).mul(0.9));
+        const rad = max(length(positionLocal.xz), 1e-6), dir = positionLocal.xz.div(rad), cr = min(rad, R.sub(r));
+        const c = vec3(dir.x.mul(cr), clamp(positionLocal.y, hs.sub(r).negate(), hs.sub(r)), dir.y.mul(cr));
+        const n = normalize(positionLocal.sub(c)).toVar(), ps = c.add(n.mul(r)).toVar();
+        const h = float(0).toVar();
+        wrapFaces('cylinder', ps.sub(n.mul(1e-4))).forEach((f) => { If(f.pick, () => { h.assign(hAt(f.uv.mul(U.uvScale).add(U.uvOffset))); }); });
+        return ps.add(n.mul(h.sub(1).mul(U.scale)));
+      })();
       else mat.positionNode = positionLocal.add(attribute('normal', 'vec3').mul(hAt(uvV).sub(1).mul(U.scale)));
     } else {
       const uvV = vec2(positionLocal.x, positionLocal.z.negate()).mul(U.uvScale).add(U.uvOffset);
@@ -1166,6 +1315,11 @@ export function buildModeMaterial(modeId, debug, res, surf = 'plane', sil = fals
       const uvDx = dFdx(uvBase).toVar(), uvDy = dFdy(uvBase).toVar();
       const V = normalize(cameraPosition.sub(positionWorld)).toVar();
       // wrapped edges: drop the parts of this face's surface that a neighbouring face's height field carves away
+      if (SHELL(wrap)) {   // the mesh already is the rounded shell: shade with its frame and texture coordinates
+        const c = vec3(0).toVar();
+        wrapFaces(wrap, positionWorld).forEach((f) => { If(f.pick, () => { c.assign(shade(f.uv.mul(U.uvScale).add(U.uvOffset), uvDx, uvDy, V, f)); }); });
+        return vec4(c, 1);
+      }
       if (wrap && wrap !== 'sphere') Discard(wrapEval(wrap, res, positionWorld, U.scale).g.lessThan(-0.03));   // the sphere mesh is already this solid
       if (wrap === 'sphere') return vec4(sphereShade(res, shade, positionWorld, uvDx, uvDy, V), 1);
       return vec4(shade(uvBase, uvDx, uvDy, V, fr), 1);

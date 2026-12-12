@@ -4,7 +4,7 @@ import { positionLocal, normalLocal } from 'three/tsl';
 import GUI from 'lil-gui';
 import { U, MODES, DEBUGS, OPT, OPT_DEFAULT, HIST, CD_B, SHADE, TERR, buildModeMaterial } from './pom.js';
 import { loadSource, probePublicTextures, normalFromHeight, PROCEDURALS } from './textures.js';
-import { makeResources, makeCacheTex, makeNormalTex, makeGrid, makeShape, makeTerrain, makeTerrainTex } from './resources.js';
+import { makeResources, makeCacheTex, makeNormalTex, makeGrid, makeShape, makeTerrain, makeTerrainTex, terrainHeight } from './resources.js';
 import { runBenchmark, runIsolated, renderTable, CAMERAS } from './bench.js';
 import AccelWorker from './worker.js?worker';
 
@@ -16,7 +16,7 @@ let VIEW = null;
 const state = {
   N: 512, procedural: 'cobble', shape: 'plane', selfShadow: true, silhouette: false, wrapEdges: false, tiles: 2, tileSize: 1, scale: 0.05, terrainAmp: 0.4, terrainWave: 5, terrainTrace: false,
   invertHeight: false, flipNormalY: false, normalStrength: 1,
-  modeA: 'reference', modeB: 'geometry', split: true, splitPos: 0.5, debug: 'shaded',
+  modeA: 'cone-opt', modeB: 'geometry', split: true, splitPos: 0.5, debug: 'shaded',
   gtMaxSegs: 1024, coneRadius: 16,
   Nc: 128, K: 8, maxAngle: 80,
   lightAz: 35, lightEl: 45,
@@ -45,6 +45,7 @@ const state = {
 }
 
 async function main() {
+  if (state.shape === 'dome' || state.shape === 'globe') state.shape = 'orb';   // removed shapes (old links)
   if (!navigator.gpu) { hud.textContent = 'WebGPU is not available in this browser.'; return; }
   const renderer = new THREE.WebGPURenderer({ antialias: false, trackTimestamp: useTS });
   renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
@@ -96,7 +97,7 @@ async function main() {
   const getMaterial = (mode, debug) => {
     const surf = state.shape === 'plane' ? 'plane' : 'mesh';
     const orb = state.shape === 'orb';
-    const wrap = state.wrapEdges && ['cube', 'cylinder', 'sphere', 'dome', 'globe', 'orb'].includes(state.shape) ? (orb ? 'dome' : state.shape) : null;
+    const wrap = state.wrapEdges && ['cube', 'cylinder', 'sphere', 'orb'].includes(state.shape) ? (orb ? 'dome' : state.shape) : null;
     const key = `${mode}|${mode === 'geometry' ? 'shaded' : debug}|${surf}|${state.silhouette}|${wrap}|${orb}|${state.selfShadow}|${state.shape === 'terrain'}|${state.terrainTrace}`;
     SHADE.shadow = state.selfShadow; SHADE.terrain = state.shape === 'terrain'; SHADE.terrTrace = state.terrainTrace;
     if (!matCache.has(key)) {
@@ -108,9 +109,13 @@ async function main() {
     return matCache.get(key);
   };
 
+  // metres one repeat of the texture covers: the tile size, or for a six-face texture the whole atlas (a face = one tile)
+  const texSize = () => state.tileSize * (src?.atlas ? src.atlas.period : 1);
+  const faceOff = () => src?.atlas || null;
+  let geomAtlas = null, rebuildGeom = null;
   const makeNormalImg = () => src.normal || {
     w: src.N, h: src.N,
-    data: normalFromHeight(src.height, src.N, (state.scale * src.N / state.tileSize) * state.normalStrength),
+    data: normalFromHeight(src.height, src.N, (state.scale * src.N / texSize()) * state.normalStrength),
   };
 
   async function reloadAll() {
@@ -118,17 +123,23 @@ async function main() {
     src = await loadSource({ N: state.N, urls, procedural: state.procedural, invert: state.invertHeight, flipNormalY: state.flipNormalY });
     userNormal = !!src.normal;
     setStatus(`building acceleration data (${src.name}, ${src.N}²)…`);
-    const accel = await callWorker({ task: 'accel', N: src.N, h: src.height, coneRadius: state.coneRadius, relaxed: new URLSearchParams(location.search).has('relaxed'), coneEps: +(new URLSearchParams(location.search).get('coneEps') || 0.04) });
+    const coneEps = +(new URLSearchParams(location.search).get('coneEps') || 0.04), horizonReach = src.atlas ? Math.round(src.atlas.margin * src.N) : src.N / 4;
+    // a saved bake is used only if it was made with the settings in force now
+    const pre = src.pre && src.pre.coneRadius === state.coneRadius && src.pre.coneEps === coneEps && src.pre.reach === horizonReach ? src.pre : null;
+    src.pre = null;
+    const accel = await callWorker({ task: 'accel', N: src.N, h: src.height, horizonReach, pre, coneRadius: state.coneRadius, relaxed: new URLSearchParams(location.search).has('relaxed'), coneEps: +(new URLSearchParams(location.search).get('coneEps') || 0.04) });
     invalidateMaterials();
     res = makeResources(src, accel, makeNormalImg(), res);
-    U.uvScale.value = 1 / state.tileSize; U.uvOffset.value = 0.5 / src.N;
+    U.uvScale.value = 1 / texSize(); U.uvOffset.value = 0.5 / src.N;
+    U.tile.value = state.tileSize; U.atlasOn.value = src.atlas?.kind === 'cube' ? 1 : 0; U.cylOn.value = src.atlas?.kind === 'cylinder' ? 1 : 0;
+    if (geomAtlas !== null && geomAtlas !== (src.atlas?.kind || '')) rebuildGeom?.();   // the meshes carry the per-face texture offsets
     // the 4-fold symmetric texture already agrees across sphere face boundaries: no blend band needed
-    U.seamBand.value = state.procedural === 'cobble4' && !urls.height ? 0 : 0.15;
+    U.seamBand.value = ['cobble4', 'cobble6'].includes(state.procedural) && !urls.height ? 0 : 0.15;
     setStatus(`ready: ${src.name}, accel ${accel.ms.toFixed(0)} ms. Cache not baked.`);
   }
 
   async function bakeCache() {
-    const Smax = Math.tan(THREE.MathUtils.degToRad(state.maxAngle)) * state.scale / state.tileSize;
+    const Smax = Math.tan(THREE.MathUtils.degToRad(state.maxAngle)) * state.scale / texSize();
     setStatus('baking directional cache…');
     const out = await callWorker({ task: 'cache', params: { Nc: state.Nc, K: state.K, Smax } });
     res.cacheTex.dispose();
@@ -191,23 +202,25 @@ async function main() {
   }
   const planeSize = () => state.tiles * state.tileSize;
   const rebuildPlane = () => {
+    geomAtlas = src.atlas?.kind || '';
     pomMesh.geometry.dispose();
     // terrain: the POM base mesh needs enough vertices to follow the hills (about 32 per noise wavelength)
     const terrain = (segs) => makeTerrain(planeSize(), segs, state.terrainAmp, state.terrainWave);
     pomMesh.geometry = state.shape === 'plane' ? makeGrid(planeSize(), 1)
       : state.shape === 'terrain' ? terrain(Math.max(8, Math.min(1024, Math.ceil((planeSize() / state.terrainWave) * 32))))
-      : makeShape(state.shape === 'orb' ? 'dome' : state.shape, state.tileSize);
+      : makeShape(state.shape === 'orb' ? 'dome' : state.shape, state.tileSize, 0, faceOff());
     U.planeHalf.value = planeSize() / 2;
     if (state.shape === 'terrain') { const old = TERR.value; TERR.value = makeTerrainTex(planeSize(), state.terrainAmp, state.terrainWave); old?.dispose?.(); }
     gtBuiltFor = '';
   };
+  rebuildGeom = rebuildPlane;
   function ensureGT() {
     const shaped = state.shape !== 'plane' && state.shape !== 'terrain';
     const perTile = shaped ? Math.min(src.N, state.gtMaxSegs / 2) : Math.max(8, Math.min(src.N, Math.floor(state.gtMaxSegs / state.tiles)));
-    const key = `${state.shape}|${state.tileSize}|${planeSize()}|${state.tiles * perTile}|${state.terrainAmp}|${state.terrainWave}`;
+    const key = `${state.shape}|${state.tileSize}|${planeSize()}|${state.tiles * perTile}|${state.terrainAmp}|${state.terrainWave}|${src.atlas?.kind}`;
     if (gtBuiltFor === key) return;
     gtMesh.geometry.dispose();
-    gtMesh.geometry = shaped ? makeShape(state.shape === 'orb' ? 'dome' : state.shape, state.tileSize, perTile)
+    gtMesh.geometry = shaped ? makeShape(state.shape === 'orb' ? 'dome' : state.shape, state.tileSize, perTile, faceOff())
       : state.shape === 'terrain' ? makeTerrain(planeSize(), state.tiles * perTile, state.terrainAmp, state.terrainWave)
       : makeGrid(planeSize(), state.tiles * perTile);
     gtBuiltFor = key;
@@ -242,24 +255,28 @@ async function main() {
   function selectCd(hybrid, band = false) {
     camera.updateMatrixWorld(); camera.updateProjectionMatrix();
     _fr.setFromProjectionMatrix(_pm.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse), camera.coordinateSystem, camera.reversedDepth);
-    const q0 = state.tileSize / src.N, S0 = q0 * CD_B, half = planeSize() / 2;
+    const q0 = texSize() / src.N, S0 = q0 * CD_B, half = planeSize() / 2;
     const focalPx = (pxHeight || renderer.domElement.height) / 2 / Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
     // the morph needs each level's range to be several blocks deep (see the CDLOD paper), hence the floor
     const r0 = Math.max(q0 * focalPx / Math.max(U.cdPx.value, 0.1), 6 * S0);
     U.cdR0.value = r0;
     let K = 0; while (S0 * 2 ** K < planeSize() - 1e-6) K++;
     const c = camera.position, reach = U.hybR.value + 1e-3, arr = cdNodes.array;
+    // terrain: LOD distance is measured from the camera's height above the ground under it; blocks may be anywhere in the hills' height range
+    const terr = state.shape === 'terrain', yLo = terr ? -2 * state.terrainAmp - state.scale : -state.scale, yHi = terr ? 2 * state.terrainAmp : 0;
+    const camY = terr ? Math.max(c.y - terrainHeight(c.x, c.z, state.terrainAmp, state.terrainWave), 0) : c.y;
+    U.cdCamY.value = camY;
     let n = 0, eff = 0;
     const bLo = U.bandLo.value, bHi = U.bandHi.value;
     const rec = (x, z, k) => {
       const S = S0 * 2 ** k;
       if (x >= half - 1e-6 || z >= half - 1e-6) return;
-      _box.min.set(x, -state.scale, z); _box.max.set(x + S, 0, z + S);
+      _box.min.set(x, yLo, z); _box.max.set(x + S, yHi, z + S);
       if (!_fr.intersectsBox(_box)) return;
       const dx = Math.max(x - c.x, 0, c.x - (x + S)), dz = Math.max(z - c.z, 0, c.z - (z + S));
       if (hybrid && Math.hypot(dx, dz) > reach) return;                 // beyond the mesh radius: POM's pixels
       if (band && (Math.hypot(dx, dz) >= bHi || Math.hypot(Math.max(Math.abs(x - c.x), Math.abs(x + S - c.x)), Math.max(Math.abs(z - c.z), Math.abs(z + S - c.z))) < bLo)) return;
-      if (k === 0 || Math.hypot(dx, dz, c.y) > r0 * 2 ** (k - 1)) {
+      if (k === 0 || Math.hypot(dx, dz, camY) > r0 * 2 ** (k - 1)) {
         if (n < CD_MAX) { arr[n * 4] = x; arr[n * 4 + 1] = z; arr[n * 4 + 2] = S; arr[n * 4 + 3] = k; n++; }
         if (band) {                                                      // share of the block inside the band (4 x 4 samples)
           let inside = 0;
@@ -275,10 +292,13 @@ async function main() {
     cdCount = n; cdEff = eff; cdGeo.instanceCount = n; cdNodes.needsUpdate = true;
   }
   function applyMode(id, debug = state.debug) {
+    // follow-terrain radius: where the displacement depth still covers terrPx pixels
+    U.terrR.value = state.scale * ((pxHeight || renderer.domElement.height) / 2 / Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2)) / Math.max(U.terrPx.value, 0.5);
     const base = id.split('@')[0];
     const gt = base === 'geometry';
-    const clip = base === 'clip' && state.shape === 'plane';
-    const hybrid = (base === 'hybrid' || base === 'hybrid-far') && state.shape === 'plane';
+    const flat = state.shape === 'plane' || state.shape === 'terrain';
+    const clip = base === 'clip' && flat;
+    const hybrid = (base === 'hybrid' || base === 'hybrid-far') && flat;
     if (gt) ensureGT();
     cdMesh.visible = clip || hybrid;
     const band = (id.split('@')[1] || '').split('+').includes('band');
@@ -312,7 +332,7 @@ async function main() {
 
   // ---- GUI -----------------------------------------------------------------------------------
   const modeOpts = Object.fromEntries(MODES.map((m) => [m.label, m.id]));
-  const gui = new GUI({ title: 'POMPOM lab' });
+  const gui = new GUI({ title: 'POMPOM lab: parallax occlusion mapping', width: 340 });
   const pickFile = (kind) => {
     const i = document.createElement('input'); i.type = 'file'; i.accept = 'image/*';
     i.onchange = async () => { urls[kind] = URL.createObjectURL(i.files[0]); await reloadAll(); };
@@ -341,62 +361,101 @@ async function main() {
   };
   let benchRunning = false;
 
-  gui.add({ copyView }, 'copyView').name('copy view + settings (link)');
-  const fTex = gui.addFolder('Textures / material');
-  fTex.add(state, 'shape', ['plane', 'terrain', 'cube', 'cylinder', 'sphere', 'dome', 'globe', 'orb']).name('shape').onChange(() => {
-    if (state.shape === 'terrain' && state.tiles < 16) { state.tiles = 16; gui.controllersRecursive().forEach((c) => c.updateDisplay()); }
-    rebuildPlane();
+  // Panel layout: what someone evaluating the technique needs is open at the top (which method, on what surface,
+  // which optional features); tuning, experiments and the in-app benchmark are collapsed under "Advanced".
+  const refresh = () => gui.controllersRecursive().forEach((c) => c.updateDisplay());
+  gui.add({ copyView }, 'copyView').name('copy link to this view + settings');
+
+  // ---- Method --------------------------------------------------------------------------------
+  const fCmp = gui.addFolder('Method');
+  const PRESETS = {
+    'recommended (4b) vs true geometry': ['cone-opt', 'geometry'],
+    'cheapest (4c) vs recommended (4b)': ['cone-far', 'cone-opt'],
+    'normal map only vs recommended': ['normal', 'cone-opt'],
+    'mesh near + POM far (H1) vs geometry': ['hybrid', 'geometry'],
+    'custom': null,
+  };
+  state.preset = Object.keys(PRESETS).find((k) => PRESETS[k] && PRESETS[k][0] === state.modeA && PRESETS[k][1] === state.modeB) || 'custom';
+  const custom = () => { state.preset = 'custom'; refresh(); layoutSplit(); };
+  fCmp.add(state, 'preset', Object.keys(PRESETS)).name('compare').onChange((name) => {
+    if (PRESETS[name]) { [state.modeA, state.modeB] = PRESETS[name]; state.split = true; state.blind = false; }
+    refresh(); layoutSplit();
+  });
+  fCmp.add(state, 'modeA', modeOpts).name('left method').onChange(custom);
+  fCmp.add(state, 'modeB', modeOpts).name('right method').onChange(custom);
+  fCmp.add(state, 'split').name('split view (drag the divider)').onChange(() => layoutSplit());
+  fCmp.add(state, 'debug', DEBUGS).name('show');
+  fCmp.add(state, 'wireframe').name('show triangles (wireframe)');
+
+  // ---- Surface -------------------------------------------------------------------------------
+  const fTex = gui.addFolder('Surface');
+  const byShape = [];                                   // [controller or folder, (shape) => visible]
+  const only = (c, test) => { byShape.push([c, test]); return c; };
+  const syncShape = () => byShape.forEach(([c, test]) => c.show(test(state.shape)));
+  fTex.add(state, 'shape', ['plane', 'terrain', 'cube', 'cylinder', 'sphere', 'orb']).name('shape').onChange(() => {
+    if (state.shape === 'terrain' && state.tiles < 16) state.tiles = 16;
+    // the cube and the cube-sphere are shown at their best: the six-face texture whose faces fit together
+    // (so the stones run on over every edge, and the sphere needs no seam blending: reloadAll sets the blend width
+    // to 0 for it) and every optional feature on
+    if (['sphere', 'cube', 'cylinder'].includes(state.shape)) {
+      const tex = { cylinder: 'cobbleCyl', cube: 'cobble6', sphere: 'cobble4' }[state.shape];   // sphere: one tile on every face, symmetric border
+      state.silhouette = state.selfShadow = state.wrapEdges = true;
+      if (state.procedural !== tex || urls.height) { state.procedural = tex; urls = {}; reloadAll().then(bakeCache).then(refresh); }
+    }
+    rebuildPlane(); syncShape(); refresh();
     setCamera(state.shape === 'plane' || state.shape === 'terrain' ? CAMERAS[2] : { elev: 25, dist: 2.2 });
   });
-  fTex.add(state, 'terrainAmp', 0, 2, 0.05).name('terrain hill height (m)').onFinishChange(rebuildPlane);
-  fTex.add(state, 'terrainWave', 1, 20, 0.5).name('terrain hill size (m)').onFinishChange(rebuildPlane);
-  fTex.add(state, 'terrainTrace').name('terrain: trace true surface (slower)');
-  fTex.add(actions, 'loadHeight').name('load height…');
-  fTex.add(actions, 'loadAlbedo').name('load albedo…');
-  fTex.add(actions, 'loadNormal').name('load normal…');
-  fTex.add(actions, 'useProcedural').name('use procedural');
-  fTex.add(state, 'procedural', Object.keys(PROCEDURALS)).name('procedural kind').onFinishChange(async () => { if (!urls.height) { await reloadAll(); await bakeCache(); } });
-  fTex.add(state, 'N', [256, 512, 1024, 2048]).name('height res').onFinishChange(reloadAll);
-  fTex.add(state, 'invertHeight').onFinishChange(reloadAll);
-  fTex.add(state, 'flipNormalY').name('flip normal Y').onFinishChange(reloadAll);
-  fTex.add(state, 'scale', 0.005, 0.2, 0.001).name('displacement (m)').onChange((v) => { U.scale.value = v; }).onFinishChange(onScaleChanged);
-  fTex.add(state, 'tileSize', 0.25, 4, 0.05).name('tile size (m)').onFinishChange(async () => { await reloadAll(); rebuildPlane(); });
-  fTex.add(state, 'tiles', 1, 64, 1).name('plane tiles').onFinishChange(rebuildPlane);
-  fTex.add(state, 'gtMaxSegs', [256, 512, 1024, 2048]).name('GT mesh max segs').onFinishChange(() => { gtBuiltFor = ''; });
+  const isTerrain = (sh) => sh === 'terrain', flat = (sh) => sh === 'plane' || sh === 'terrain';
+  only(fTex.add(state, 'terrainAmp', 0, 2, 0.05).name('hill height (m)').onFinishChange(rebuildPlane), isTerrain);
+  only(fTex.add(state, 'terrainWave', 1, 20, 0.5).name('hill size (m)').onFinishChange(rebuildPlane), isTerrain);
+  only(fTex.add(state, 'tiles', 1, 64, 1).name('size (tiles per side)').onFinishChange(rebuildPlane), flat);
+  fTex.add(state, 'procedural', Object.keys(PROCEDURALS)).name('built-in texture').onFinishChange(async () => { urls = {}; await reloadAll(); await bakeCache(); });
+  fTex.add(state, 'scale', 0.005, 0.2, 0.001).name('displacement depth (m)').onChange((v) => { U.scale.value = v; }).onFinishChange(onScaleChanged);
+  fTex.add(state, 'tileSize', 0.25, 4, 0.05).name('texture tile size (m)').onFinishChange(async () => { await reloadAll(); rebuildPlane(); });
+  const fOwn = fTex.addFolder('Your own textures').close();
+  fOwn.add(actions, 'loadHeight').name('load height map…');
+  fOwn.add(actions, 'loadAlbedo').name('load albedo…');
+  fOwn.add(actions, 'loadNormal').name('load normal map…');
+  fOwn.add(actions, 'useProcedural').name('back to the built-in texture');
+  fOwn.add(state, 'N', [256, 512, 1024, 2048]).name('height map resolution').onFinishChange(reloadAll);
+  fOwn.add(state, 'invertHeight').name('invert height').onFinishChange(reloadAll);
+  fOwn.add(state, 'flipNormalY').name('flip normal Y').onFinishChange(reloadAll);
 
-  const fCmp = gui.addFolder('Compare');
-  fCmp.add(state, 'split').name('split view').onChange(() => layoutSplit());
-  fCmp.add(state, 'modeA', modeOpts).name('A (left / main)').onChange(() => layoutSplit());
-  fCmp.add(state, 'modeB', modeOpts).name('B (right)').onChange(() => layoutSplit());
-  fCmp.add(state, 'debug', DEBUGS).name('view');
-  fCmp.add(state, 'blind').name('blind test (shuffle + hide labels)').onChange((on) => {
-    if (on && Math.random() < 0.5) { [state.modeA, state.modeB] = [state.modeB, state.modeA]; }
-    if (!on) gui.controllersRecursive().forEach((c) => c.updateDisplay());
-    layoutSplit();
-  });
-  fCmp.add(state, 'silhouette').name('silhouettes (POM)');
-  fCmp.add(state, 'wrapEdges').name('wrap edges / seams (shapes)');
-  fCmp.add(U.seamBand, 'value', 0, 0.5, 0.01).name('sphere seam blend width').listen();
-  fCmp.add({ get v() { return U.seamHeight.value > 0.5; }, set v(x) { U.seamHeight.value = x ? 1 : 0; } }, 'v').name('sphere seam: height-based blend');
-  fCmp.add(state, 'wireframe').name('show wireframe');
+  // ---- Features ------------------------------------------------------------------------------
+  const fFeat = gui.addFolder('Optional features');
+  fFeat.add(state, 'silhouette').name('silhouettes (true outline)');
+  fFeat.add(state, 'selfShadow').name('self-shadow (horizon map)');
+  only(fFeat.add(state, 'wrapEdges').name('continuous over edges / seams'), (sh) => !flat(sh));
+  only(fFeat.add(state, 'terrainTrace').name('follow surface exactly (slower)'), (sh) => sh === 'terrain' || sh === 'cube' || sh === 'cylinder');
 
-  const fPar = gui.addFolder('Intersection parameters');
-  fPar.add(U.steps, 'value', 4, 128, 1).name('linear steps');
-  fPar.add(U.coneSteps, 'value', 4, 64, 1).name('cone steps');
+  // ---- Camera / light ------------------------------------------------------------------------
+  const fCam = gui.addFolder('Camera and light').close();
+  CAMERAS.forEach((c) => fCam.add({ go: () => setCamera(c) }, 'go').name('view: ' + c.name));
+  fCam.add(state, 'flySpeed', 0.1, 10, 0.1).name('WASD fly speed (m/s)');
+  fCam.add(state, 'lightAz', 0, 360, 1).name('light direction (°)').onChange(updateLight);
+  fCam.add(state, 'lightEl', 5, 90, 1).name('light height (°)').onChange(updateLight);
+  fCam.add(U.shadowSoft, 'value', 0.02, 1, 0.01).name('shadow softness');
+  fCam.add(U.shadowStrength, 'value', 0, 1, 0.05).name('shadow strength');
+
+  // ---- Advanced ------------------------------------------------------------------------------
+  const fAdv = gui.addFolder('Advanced (tuning and experiments)').close();
+  const fPar = fAdv.addFolder('Tracer limits').close();
+  fPar.add(U.steps, 'value', 4, 128, 1).name('linear steps (2, 3)');
+  fPar.add(U.coneSteps, 'value', 4, 64, 1).name('cone steps (4, 4b, 4c)');
   fPar.add(U.relax, 'value', 1, 8, 0.1).name('cone relax ×');
-  fPar.add(U.maxIter, 'value', 8, 128, 1).name('max-mip iterations');
-  fPar.add(U.lodOn, 'value', 0, 1, 1).name('projected-parallax fade');
-  fPar.add(U.fadeLo, 'value', 0, 4, 0.1).name('fade lo (px)');
-  fPar.add(U.fadeHi, 'value', 0.5, 16, 0.1).name('fade hi (px)');
-  fPar.add(U.iterScale, 'value', 4, 128, 1).name('iteration heat scale');
-  fPar.add(U.errScalePx, 'value', 0.25, 16, 0.25).name('error heat scale (px)');
-  fPar.add(OPT_DEFAULT, 'lod').name('height LOD (4b cone)').onChange(() => invalidateMaterials());
-  fPar.add(OPT_DEFAULT, 'lodMip').name('height LOD (5b max-mip)').onChange(() => invalidateMaterials());
-  fPar.add(U.lodBias, 'value', -3, 3, 0.25).name('height LOD bias');
-  fPar.add(state, 'coneRadius', 4, 48, 1).name('cone search radius').onFinishChange(reloadAll);
+  fPar.add(U.maxIter, 'value', 8, 128, 1).name('max-mip iterations (5, 5b)');
+  fPar.add(state, 'coneRadius', 4, 48, 1).name('cone bake search radius (texels)').onFinishChange(reloadAll);
 
-  const fFar = gui.addFolder('Distance falloff (4c)');
-  // the four settings measured with the CLI benchmark; picking one moves the sliders below
+  const fLod = fAdv.addFolder('Level of detail').close();
+  fLod.add(OPT_DEFAULT, 'lod').name('height LOD (4b cone)').onChange(() => invalidateMaterials());
+  fLod.add(OPT_DEFAULT, 'lodMip').name('height LOD (5b max-mip)').onChange(() => invalidateMaterials());
+  fLod.add(U.lodBias, 'value', -3, 3, 0.25).name('height LOD bias');
+  fLod.add({ get v() { return U.lodOn.value > 0.5; }, set v(x) { U.lodOn.value = x ? 1 : 0; } }, 'v').name('fade out sub-pixel parallax');
+  fLod.add(U.fadeLo, 'value', 0, 4, 0.1).name('fade: gone below (px)');
+  fLod.add(U.fadeHi, 'value', 0.5, 16, 0.1).name('fade: full above (px)');
+
+  const fFar = fAdv.addFolder('Distance falloff (4c)').close();
+  // the settings measured with the CLI benchmark; picking one moves the sliders below
   const FAR_PRESETS = {
     'low cost (default), 1–8 m, flatten to 0': { farStart: 1, farEnd: 8, farLod: 4, farSteps: 3, farRefine: 1, farDisp: 0 },
     'off (no falloff, same as 4b)': { farStart: 30, farEnd: 60, farLod: 0, farSteps: 24, farRefine: 6, farDisp: 1 },
@@ -407,7 +466,7 @@ async function main() {
     '1–5 m, harsher + flatten to 0': { farStart: 1, farEnd: 5, farLod: 3, farSteps: 4, farRefine: 0, farDisp: 0 },
     '0–3 m, harsher + flatten to 0': { farStart: 0, farEnd: 3, farLod: 3, farSteps: 4, farRefine: 0, farDisp: 0 },
   };
-  state.farPreset = Object.keys(FAR_PRESETS)[0];
+  if (!FAR_PRESETS[state.farPreset]) state.farPreset = Object.keys(FAR_PRESETS)[0];
   fFar.add(state, 'farPreset', Object.keys(FAR_PRESETS)).name('preset').onChange((name) => {
     for (const [k, v] of Object.entries(FAR_PRESETS[name])) U[k].value = v;
     fFar.controllers.forEach((c) => c.updateDisplay());
@@ -419,34 +478,42 @@ async function main() {
   fFar.add(U.farRefine, 'value', 0, 6, 1).name('min refine taps');
   fFar.add(U.farDisp, 'value', 0, 1, 0.05).name('displacement at full (×)');
 
-  const fMesh = gui.addFolder('Mesh LOD / hybrid (M1, H1, H2)');
+  fLod.add(U.terrPx, 'value', 1, 64, 1).name('follow terrain while depth > (px)');
+  const fMesh = fAdv.addFolder('Mesh LOD and hybrids (M1, H1, H2)').close();
   fMesh.add(U.cdPx, 'value', 0.5, 8, 0.25).name('mesh quad size (px)');
   fMesh.add(U.hybR, 'value', 0, 20, 0.1).name('hybrid: mesh radius (m)');
   fMesh.add(U.hybBand, 'value', 0, 3, 0.05).name('hybrid: blend band (m)');
 
-  const fCache = gui.addFolder('Directional cache (Exp. A / F)');
+  only(fFeat.add(U.edgeRound, 'value', 0.005, 0.3, 0.005).name('edge rounding (m)'), (sh) => sh === 'cube' || sh === 'cylinder');
+  const fSeam = only(fAdv.addFolder('Cube-sphere seams').close(), (sh) => sh === 'sphere');
+  fSeam.add(U.seamBand, 'value', 0, 0.5, 0.01).name('blend width').listen();
+  fSeam.add({ get v() { return U.seamHeight.value > 0.5; }, set v(x) { U.seamHeight.value = x ? 1 : 0; } }, 'v').name('height-based blend');
+
+  const fCache = fAdv.addFolder('Directional cache (7, 8, 9)').close();
   fCache.add(state, 'Nc', [64, 128, 256]).name('spatial res');
   fCache.add(state, 'K', [4, 6, 8, 12, 16]).name('dirs per axis');
   fCache.add(state, 'maxAngle', 40, 87, 1).name('max view angle');
   fCache.add(U.refineDelta, 'value', 0.005, 0.2, 0.005).name('refine bracket');
   fCache.add(actions, 'rebake').name('bake cache');
 
-  const fCam = gui.addFolder('Camera / light');
-  fCam.add(state, 'flySpeed', 0.1, 10, 0.1).name('WASD speed (m/s)');
-  CAMERAS.forEach((c) => fCam.add({ go: () => setCamera(c) }, 'go').name(c.name));
-  fCam.add(state, 'lightAz', 0, 360, 1).onChange(updateLight);
-  fCam.add(state, 'lightEl', 5, 90, 1).onChange(updateLight);
-  fCam.add(state, 'selfShadow').name('self-shadow (horizon map)');
-  fCam.add(U.shadowSoft, 'value', 0.02, 1, 0.01).name('shadow softness');
-  fCam.add(U.shadowStrength, 'value', 0, 1, 0.05).name('shadow strength');
+  const fDbg = fAdv.addFolder('Comparison tools').close();
+  fDbg.add(state, 'blind').name('blind test (shuffle sides, hide labels)').onChange((on) => {
+    if (on && Math.random() < 0.5) { [state.modeA, state.modeB] = [state.modeB, state.modeA]; }
+    if (!on) refresh();
+    layoutSplit();
+  });
+  fDbg.add(U.iterScale, 'value', 4, 128, 1).name('iteration heat scale');
+  fDbg.add(U.errScalePx, 'value', 0.25, 16, 0.25).name('error heat scale (px)');
+  fDbg.add(state, 'gtMaxSegs', [256, 512, 1024, 2048]).name('true-geometry mesh density cap').onFinishChange(() => { gtBuiltFor = ''; });
 
-  const fB = gui.addFolder('Benchmark');
+  const fB = fAdv.addFolder('In-app benchmark').close();
   fB.add(state.bench, 'r1080').name('1080p'); fB.add(state.bench, 'r1440').name('1440p'); fB.add(state.bench, 'r4k').name('4K');
   fB.add(state.bench, 'scoreRes', ['1080p', '1440p', '4K']).name('score at');
   fB.add(state.bench, 'frames', 5, 200, 1); fB.add(state.bench, 'repeat', 1, 8, 1).name('stacked draws');
   fB.add(state.bench, 'wQ', 0, 1, 0.05).name('quality weight');
   fB.add(state.bench, 'budgetMs', 0.25, 5, 0.05).name('budget ms');
   fB.add(actions, 'runBench').name('run benchmark');
+  syncShape();
 
   // ---- split view ----------------------------------------------------------------------------
   const label = (id) => MODES.find((m) => m.id === id).label;
@@ -503,6 +570,8 @@ async function main() {
       let views, setView;
       if (opts.scene === 'orbit') {
         views = CAMERAS; setView = (i) => setCamera(shape === 'plane' ? CAMERAS[i] : { elev: CAMERAS[i].elev, dist: 1.6 });
+        // --set camH=40: straight down from that height instead (terrain timing from far above)
+        if (opts.set?.camH) setView = () => { camera.position.set(0.02, opts.set.camH, 0.478); controls.target.set(0.02, -0.02, 0.4778); camera.lookAt(controls.target); controls.update(); };
       } else {
         // horizon stress scene: a large tiled plane seen from standing/crouching height, pitched so the surface
         // fills the frame and runs out to the horizon near the top edge.
@@ -534,6 +603,7 @@ async function main() {
       };
     } finally { benchRunning = false; pxHeight = 0; }
   };
+  window.pompomRenderer = renderer; window.pompomU = U; window.pompomState = state;
   window.pompomCamera = camera; window.pompomControls = controls;   // for debugging from the console
   window.pompomReady = true;
 
@@ -565,7 +635,7 @@ async function main() {
       orbOff.x += R * d.dot(_x); orbOff.y -= R * d.dot(_z);
       orbC.copy(c1);
     }
-    const T = state.tileSize; orbOff.x = ((orbOff.x % T) + T) % T; orbOff.y = ((orbOff.y % T) + T) % T;
+    const T = texSize(); orbOff.x = ((orbOff.x % T) + T) % T; orbOff.y = ((orbOff.y % T) + T) % T;
     pomMesh.quaternion.copy(orbQ); gtMesh.quaternion.copy(orbQ);
     U.orbRotT.value.setFromMatrix4(_m4.makeRotationFromQuaternion(orbQ)); U.orbRot.value.copy(U.orbRotT.value).transpose();
     U.orbOff.value.copy(orbOff); U.orbAxis.value.copy(orbC);

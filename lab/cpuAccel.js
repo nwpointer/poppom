@@ -39,43 +39,6 @@ export function buildPyramid(h, N) {
   return pyr;
 }
 
-// ---- cone map -----------------------------------------------------------------------------------
-// c(i) = min over texels j with h_j > h_i of  dist_uv(i,j) / (h_j - h_i)  (uv per unit normalised height).
-// Because both depth and height are normalised, c does not depend on displacement scale.
-// Search is limited to radius R texels; beyond R the bound (R/N)/(1-h_i) is exact-conservative.
-// NOTE: this is the CONSERVATIVE (Dummer) cone. The "relaxed" mode in the shader just scales c by a factor.
-// eps > 0 additionally returns `coneEps`: the cone for a surface whose other texels are lowered by eps relative to
-// the apex, i.e. bumps up to eps (normalised height) above the apex no longer narrow the cone and may be stepped
-// through. That makes texel-scale noise stop choking the cones, at a bounded cost: only features lower than eps
-// can be missed (unlike scaling the whole cone, which also lets rays through tall thin features).
-export function buildCone(h, N, R, onProgress, eps = 0) {
-  const W = 2 * R + 1, CMAX = 64, m = N - 1;
-  const dist = new Float32Array(W * W);
-  for (let dy = -R; dy <= R; dy++) for (let dx = -R; dx <= R; dx++) dist[(dy + R) * W + dx + R] = Math.hypot(dx, dy) / N;
-  const cone = new Float32Array(N * N), coneEps = eps > 0 ? new Float32Array(N * N) : null;
-  for (let j = 0; j < N; j++) {
-    for (let i = 0; i < N; i++) {
-      const hi = h[j * N + i];
-      let best = (R / N) / Math.max(1 - hi, 1e-3), bestE = best;
-      for (let dy = -R; dy <= R; dy++) {
-        const row = ((j + dy) & m) * N, drow = (dy + R) * W + R;
-        for (let dx = -R; dx <= R; dx++) {
-          const dh = h[row + ((i + dx) & m)] - hi;
-          if (dh > 1e-5) {
-            const r = dist[drow + dx] / dh; if (r < best) best = r;
-            if (dh > eps + 1e-5) { const re = dist[drow + dx] / (dh - eps); if (re < bestE) bestE = re; }
-          }
-        }
-      }
-      cone[j * N + i] = best > CMAX ? CMAX : best;
-      if (coneEps) coneEps[j * N + i] = bestE > CMAX ? CMAX : bestE;
-    }
-    if (onProgress && (j & 7) === 7) onProgress((j + 1) / N);
-  }
-  if (coneEps) cone.eps = coneEps;
-  return cone;
-}
-
 // ---- relaxed, directional cone map ---------------------------------------------------------------
 // A relaxed cone may let a ray ENTER the surface but never leave it again, so a step that ends below the surface
 // brackets the first hit and nothing thin is skipped. (Scaling a conservative cone, as the "relax x" slider does,
@@ -276,26 +239,8 @@ export function bakeStartCache(h, N, { Nc, K, Smax }, onProgress) {
 }
 
 
-// Horizon map for self-shadowing: for every texel and 8 azimuths (k * 45 degrees in uv space, u = +i, v = +j) the
-// steepest slope up to anything in that direction, max((h(q) - h(p)) / |q - p|) with distances in uv, so it is
-// independent of the displacement scale and tile size (the shader multiplies by scale x uvScale to get tan(elevation)).
-// Searched out to a quarter of the tile: every texel for the first 32, every 4th beyond. Stored as
-// round(255 * sqrt(min(slope, HORIZON_MAX) / HORIZON_MAX)) in two RGBA8 images (azimuths 0-3 and 4-7).
-export const HORIZON_MAX = 64;
-export function buildHorizon(h, N) {
-  const a = new Uint8Array(N * N * 4), b = new Uint8Array(N * N * 4), m = N - 1;
-  const dist = []; for (let d = 1; d <= Math.min(32, N / 4); d++) dist.push(d); for (let d = 36; d <= N / 4; d += 4) dist.push(d);
-  for (let k = 0; k < 8; k++) {
-    const cx = Math.cos((k * Math.PI) / 4), cy = Math.sin((k * Math.PI) / 4), out = k < 4 ? a : b, ch = k & 3;
-    const ox = dist.map((d) => Math.round(cx * d)), oy = dist.map((d) => Math.round(cy * d)), inv = dist.map((d, i) => N / Math.hypot(ox[i], oy[i]));
-    for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
-      const h0 = h[j * N + i]; let best = 0;
-      for (let t = 0; t < dist.length; t++) {
-        const s = (h[((j + oy[t]) & m) * N + ((i + ox[t]) & m)] - h0) * inv[t];
-        if (s > best) best = s;
-      }
-      out[(j * N + i) * 4 + ch] = Math.round(255 * Math.sqrt(Math.min(best, HORIZON_MAX) / HORIZON_MAX));
-    }
-  }
-  return { a, b };
-}
+// Version of the saved bakes in public/baked (scripts/bake.mjs): raise it when a generator or a bake changes.
+export const BAKE_VERSION = 1;
+
+// The bakes the library needs live in it; the lab uses the same code.
+export { buildCone, buildHorizon, HORIZON_MAX, heightLods, coneEnc8, coneRadiusAt } from '../src/bakeCore.js';

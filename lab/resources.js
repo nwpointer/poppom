@@ -1,5 +1,5 @@
 import * as THREE from 'three/webgpu';
-import { toHalf } from './halfFloat.js';
+import { toHalf, fromHalf } from './halfFloat.js';
 
 function dataTex(data, w, h, format, type, filter = THREE.LinearFilter) {
   const t = new THREE.DataTexture(data, w, h, format, type);
@@ -39,6 +39,47 @@ function colorTex(img, srgb) {
   return t;
 }
 
+// Max pyramid (first N-level pyramid of accel.pyr) as an R8 texture with explicit mips, rounded UP so every value is
+// still an upper bound. Nearest filtering: a sample at a cell centre is that cell.
+function pyramidTex(pyr, N) {
+  const levels = [];
+  let o = 0;
+  for (let S = N; S >= 1; S >>= 1) {
+    const d = new Uint8Array(S * S);
+    for (let i = 0; i < S * S; i++) d[i] = Math.min(255, Math.ceil(pyr[o + i] * 255 - 1e-6));
+    levels.push(d); o += S * S;
+  }
+  const t = new THREE.DataTexture(levels[0], N, N, THREE.RedFormat, THREE.UnsignedByteType);
+  t.mipmaps = levels.map((data, k) => ({ data, width: N >> k, height: N >> k }));
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.magFilter = THREE.NearestFilter; t.minFilter = THREE.NearestMipmapNearestFilter;
+  t.generateMipmaps = false; t.needsUpdate = true;
+  return t;
+}
+function patchTex(patch, N) {
+  const d = new Uint16Array(N * N * 4);
+  for (let i = 0; i < N * N * 4; i++) d[i] = toHalf(patch[i]);
+  const t = new THREE.DataTexture(d, N, N, THREE.RGBAFormat, THREE.HalfFloatType);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.magFilter = t.minFilter = THREE.NearestFilter; t.generateMipmaps = false; t.needsUpdate = true;
+  return t;
+}
+
+// Min pyramid with the max pyramid's layout (level 0 cell = lowest of its 4 corner texels), for OPT.flat.
+function minPyramid(hHalf, N) {
+  let total = 0; for (let S = N; S >= 1; S >>= 1) total += S * S;
+  const out = new Float32Array(total), m = N - 1, h = new Float32Array(N * N);
+  for (let i = 0; i < N * N; i++) h[i] = fromHalf(hHalf[i]);
+  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) out[j * N + i] = Math.min(h[j * N + i], h[j * N + ((i + 1) & m)], h[((j + 1) & m) * N + i], h[((j + 1) & m) * N + ((i + 1) & m)]);
+  let po = 0, o = N * N;
+  for (let S = N >> 1; S >= 1; S >>= 1) {
+    const P = S * 2;
+    for (let j = 0; j < S; j++) for (let i = 0; i < S; i++) out[o + j * S + i] = Math.min(out[po + 2 * j * P + 2 * i], out[po + 2 * j * P + 2 * i + 1], out[po + (2 * j + 1) * P + 2 * i], out[po + (2 * j + 1) * P + 2 * i + 1]);
+    po = o; o += S * S;
+  }
+  return out;
+}
+
 // accel = worker 'accel' result; normalImg = {w,h,data}
 export function makeResources(src, accel, normalImg, old) {
   if (old) disposeResources(old);
@@ -56,7 +97,10 @@ export function makeResources(src, accel, normalImg, old) {
     albedoTex: colorTex(src.albedo, true),
     normalTex: colorTex(normalImg, false),
     pyrAttr: new THREE.StorageBufferAttribute(accel.pyr, 1),
+    pyrTex: pyramidTex(accel.pyr, N),                     // the same pyramid as an 8-bit mip chain (OPT.pyrTex)
+    patchTex: patchTex(accel.patch, N),                   // level 0 patch coefficients as RGBA16F (OPT.patchTex)
     pyrCount: accel.pyr.length,
+    minAttr: (() => { const a = minPyramid(accel.hHalf, N); return new THREE.StorageBufferAttribute(a, 1); })(),
     patchAttr: new THREE.StorageBufferAttribute(accel.patch, 4),
     cacheTex: makeCacheTex(new Uint16Array(1), 1, 1),     // placeholder until baked
     startTex: makeCacheTex(new Uint16Array(1), 1, 1),     // conservative start depths, placeholder until baked
@@ -78,7 +122,7 @@ export function makeCacheTex(data, Nc, layers) {
 }
 
 export function disposeResources(r) {
-  for (const k of ['heightTex', 'coneTex', 'coneDirTex', 'cone8Tex', 'cone8FTex', 'horATex', 'horBTex', 'albedoTex', 'normalTex', 'cacheTex', 'startTex']) r[k]?.dispose();
+  for (const k of ['heightTex', 'coneTex', 'coneDirTex', 'cone8Tex', 'cone8FTex', 'pyrTex', 'patchTex', 'horATex', 'horBTex', 'albedoTex', 'normalTex', 'cacheTex', 'startTex']) r[k]?.dispose();
 }
 
 // Flat grid in the XZ plane facing +y; x right, z toward viewer. Position attribute only.

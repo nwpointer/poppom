@@ -124,6 +124,25 @@ export const OPT = {
   lod: true,      // cone: trace the height field's mip level that matches the pixel footprint (see U.lodBias)
   lodMip: false,  // max-mip: same. Off by default: measured no speed-up on the minor axis and it costs accuracy
   lodMinor: true, // LOD from the pixel footprint's minor axis (like anisotropic filtering); off = major axis: faster, blurrier
+  // max-mip experiments (all off by default until measured):
+  pyrTex: false,  // max-mip: pyramid from an 8-bit mip-chain texture instead of a float storage buffer
+  patchTex: false, // max-mip: leaf patch from an RGBA16F texture instead of the storage buffer
+  coneStart: false, // max-mip: first 8 conservative cone steps (cone map x 1, never crosses the surface), then the hierarchy from there at level 1
+  coneStart4: false, // the same with 4 steps
+  coneStart16: false, // the same with 16 steps
+  capT: true,     // max-mip: at the step cap, report where the ray has got to (still above the surface) instead of the bottom
+  asc2: false,    // max-mip: after leaving a cell, go up two levels when the grandparent's boundary was crossed too
+  // flat: a cell the ray is certain to hit inside (it is still in the cell at the depth of the cell's LOWEST point)
+  // and whose height range is under a quarter pixel of parallax is taken as hit at its max plane: flat tops and
+  // distant ground end high up the hierarchy. flat2: half a pixel.
+  flat: false, flat2: false, flat4: false,
+  // farCone: pixels whose footprint (short axis) is 2 texels or more are traced by the optimised cone march (4b)
+  // instead: far away the hierarchy is at its most expensive and thin features are under a pixel anyway.
+  // farCone2: from 4 texels. farCone0: from 1.4 texels. Needs the cone switches too (filt+filtMul+compact+lod+lodMinor).
+  farCone: false, farCone2: false, farCone0: false,
+  noSolve: false, // (measurement) max-mip: at a leaf take the cell's max plane as the hit, no patch solve
+  pix: false,     // max-mip: stop descending at cells of half a pixel and take the cell's max plane as the hit
+  pix1: false,    // max-mip: the same at cells of a whole pixel
   tol: false,     // cone: stop once the ray is within a quarter pixel of the surface (then extrapolate to it)
 };
 export const OPT_DEFAULT = { ...OPT };
@@ -339,7 +358,10 @@ function makeShared(res, curved = false) {
   //  * level, cell and pyramid offset use integer shifts / masks instead of exp2 / floor / divide;
   //  * OPT.plane, OPT.ascent, OPT.patch as described on OPT.
   const patchBuf = storage(res.patchAttr, 'vec4', res.patchAttr.count).toReadOnly();
-  const maxmipOpt = Fn(([uv0, s, cK, tEnd, tolT, lodF]) => {
+  const minBuf = storage(res.minAttr, 'float', res.minAttr.count).toReadOnly();
+  const maxmipOpt = Fn(([uv0, s, cK, tEnd, tolT, lodF, fpTex]) => {
+    const hyb = OPT.farCone || OPT.farCone2 || OPT.farCone0, out = vec3(0).toVar();
+    const hierarchy = () => {
     const TE = TEND(tEnd), LMAX = Math.log2(N);
     // OPT.lodMip: trace level kL of the height LOD chain = a field of Nk x Nk texels with its own pyramid and patches
     const kL = OPT.lodMip ? uint(lodF).toVar() : uint(0);
@@ -358,8 +380,21 @@ function makeShared(res, curved = false) {
     const eps = min(float(1e-3).div(maxAbs), 1e-3).toVar();
     const L = min(uint(clamp(floor(log2(max(maxAbs, 1))), 0, LMAX)), LMAXk).toVar();
     const t = float(0).toVar(), tRes = float(TE).toVar(), it = float(0).toVar();
+    if (!curved && (OPT.coneStart || OPT.coneStart4 || OPT.coneStart16)) {
+      const sLen = max(length(s), 1e-5), ct = texture(res.coneTex);
+      Loop(OPT.coneStart16 ? 16 : OPT.coneStart4 ? 4 : 8, () => {
+        const d = ct.sample(uv0.add(s.mul(t))).level(float(0)), gap = float(1).sub(d.x).sub(t);
+        it.addAssign(1);
+        If(gap.lessThan(2e-3), () => { Break(); });
+        t.addAssign(d.y.mul(gap).div(sLen.add(d.y)).mul(0.98));
+      });
+      L.assign(min(L, uint(1)));
+    }
+    // pixel footprint along its long axis, in texels (tolT = a quarter of it in t units): cells no larger than half
+    // of it (pix) or all of it (pix1) are not worth descending into
+    const Lpix = OPT.pix || OPT.pix1 ? uint(clamp(floor(log2(max(tolT.mul(4).mul(length(s)).mul(Nf), 1))).sub(OPT.pix1 ? 0 : 1), 0, LMAX)).toVar() : null;
     Loop(MAXMIP_CAP, ({ i }) => {
-      If(float(i).greaterThanEqual(U.maxIter).or(t.greaterThanEqual(TE)), () => { Break(); });
+      If(float(i).greaterThanEqual(U.maxIter).or(t.greaterThanEqual(TE)), () => { if (OPT.capT) tRes.assign(min(t, TE)); Break(); });
       it.addAssign(1);
       const q = q0.add(st.mul(t));
       const cs = float(uint(1).shiftLeft(L));
@@ -367,7 +402,7 @@ function makeShared(res, curved = false) {
       const S = Nk.shiftRight(L);
       const cw = uvec2(ivec2(cellf)).bitAnd(uvec2(S.sub(1)));           // periodic wrap (two's complement)
       const off = pyrBase.add(N2.sub(S.mul(S)).mul(4).div(3));
-      const H = pyr.element(off.add(cw.y.mul(S)).add(cw.x));
+      const H = OPT.pyrTex ? texture(res.pyrTex).sample(vec2(cw).add(0.5).div(float(S))).level(float(L)).x : pyr.element(off.add(cw.y.mul(S)).add(cw.x));
       const tv = cellf.add(hiSide).mul(cs).sub(q0).mul(inv);             // exit parameter per axis
       const tEx = max(min(min(tv.x, tv.y), TE), t);
       const tPlane = float(1).sub(H);
@@ -380,18 +415,30 @@ function makeShared(res, curved = false) {
           const exitX = tv.x.lessThanEqual(tv.y);
           const odd = select(exitX, cw.x, cw.y).bitAnd(uint(1)).equal(uint(1));
           const plus = select(exitX, hiSide.x, hiSide.y).greaterThan(0.5);
-          L.assign(min(L.add(select(odd.equal(plus), uint(1), uint(0))), LMAXk));
+          if (OPT.asc2) {
+            const two = select(exitX, cw.x, cw.y).bitAnd(uint(3)).equal(select(plus, uint(3), uint(0)));
+            L.assign(min(L.add(select(odd.equal(plus), select(two, uint(2), uint(1)), uint(0))), LMAXk));
+          } else L.assign(min(L.add(select(odd.equal(plus), uint(1), uint(0))), LMAXk));
         } else {
           L.assign(min(L.add(uint(1)), LMAXk));
         }
       }).ElseIf(L.greaterThan(uint(0)), () => {
         // nothing in this cell can be hit above its max: jump to where the ray reaches that depth
         // (curved: first root of D(t) = tPlane, which exists because dMax >= tPlane)
+        if (OPT.flat || OPT.flat2 || OPT.flat4) {
+          const Hmin = minBuf.element(off.add(cw.y.mul(S)).add(cw.x));
+          If(tEx.greaterThanEqual(float(1).sub(Hmin)).and(H.sub(Hmin).lessThanEqual(tolT.mul(OPT.flat4 ? 4 : OPT.flat2 ? 2 : 1))), () => { tRes.assign(min(max(t, tPlane), TE)); Break(); });
+        }
+        if (OPT.pix || OPT.pix1) If(L.lessThanEqual(Lpix), () => { tRes.assign(min(max(t, tPlane), TE)); Break(); });
         if (OPT.plane) t.assign(max(t, curved ? tPlane.mul(2).div(float(1).add(sqrt(max(float(1).sub(cK.mul(tPlane).mul(4)), 0)))) : tPlane));
         L.subAssign(uint(1));
       }).Else(() => {
+        if (OPT.noSolve) { tRes.assign(min(max(t, tPlane), TE)); Break(); }
         let h00, dX, dY, dXY;
-        if (OPT.patch || OPT.lodMip) {
+        if (OPT.patchTex) {
+          const P = texture(res.patchTex).sample(vec2(cw).add(0.5).div(Nf)).level(float(0));
+          h00 = P.x; dX = P.y; dY = P.z; dXY = P.w;
+        } else if (OPT.patch || OPT.lodMip) {
           const P = patchBuf.element(patchBase.add(cw.y.mul(Nk)).add(cw.x));
           h00 = P.x; dX = P.y; dY = P.z; dXY = P.w;
         } else {
@@ -425,7 +472,11 @@ function makeShared(res, curved = false) {
         t.assign(tEx.add(eps));
       });
     });
-    return vec3(tRes, it, 0);
+      out.assign(vec3(tRes, it, 0));
+    };
+    if (hyb) If(fpTex.greaterThanEqual(OPT.farCone2 ? 4 : OPT.farCone0 ? 1.4 : 2), () => { out.assign(coneOpt(uv0, s, cK, tEnd, tolT, lodF, float(0), float(0))); }).Else(hierarchy);
+    else hierarchy();
+    return out;
   });
 
   // ---- 4b: cone stepping, optimised -------------------------------------------------------------
@@ -947,7 +998,8 @@ function pomFragment(modeId, debug, res, surf, sil, wrap = null) {
         // height LOD for the optimised tracers: the mip whose texels are about one pixel wide
         const fpLod = OPT.lodMinor ? max(min(length(uvDx), length(uvDy)), 1e-9) : footprint;
         const lodF = clamp(floor(log2(max(fpLod.mul(res.N), 1)).add(U.lodBias).add(farQ.mul(U.farLod))), 0, res.lodMax);
-        const r = trace(uvBase, slope, cK, tEnd, footprint.mul(0.25).div(max(length(slope), 1e-9)), lodF, histT, farQ);
+        const r = modeId === 'maxmip-opt' ? trace(uvBase, slope, cK, tEnd, footprint.mul(0.25).div(max(length(slope), 1e-9)), lodF, fpLod.mul(res.N))
+          : trace(uvBase, slope, cK, tEnd, footprint.mul(0.25).div(max(length(slope), 1e-9)), lodF, histT, farQ);
         tHit.assign(r.x); iters.assign(r.y); fb.assign(r.z);
       });
     }

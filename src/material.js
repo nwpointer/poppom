@@ -4,7 +4,7 @@ import { PomBake, bakeHeightMap, HORIZON_MAX } from './bake.js';
 import {
   Fn, If, Loop, Break, Discard, float, vec2, vec3, vec4, uniform, texture, uv as meshUV, positionWorld, normalWorldGeometry,
   cameraPosition, cameraViewMatrix, cameraWorldMatrix, dFdx, dFdy, cross, dot, max, min, clamp, floor, log2, length, normalize, smoothstep,
-  mix, select, atan, abs, mod, sqrt, fract, exp2, screenCoordinate, modelWorldMatrix, modelWorldMatrixInverse,
+  mix, select, atan, abs, mod, sqrt, fract, exp2, step, screenCoordinate, modelWorldMatrix, modelWorldMatrixInverse,
 } from 'three/tsl';
 
 const MAX_STEPS = 64, MAX_MIP_STEPS = 160;
@@ -73,8 +73,13 @@ function shellPoint(kind, su, p, v = (x) => x) {
  * @param {number} [options.depth=0.05]        displacement depth, world units (the surface is pushed IN by up to this)
  * @param {number|THREE.Vector2} [options.repeat=1]  texture repeats per unit of uv
  * @param {Node} [options.uv]                  texture coordinates to use instead of the mesh's uv attribute
- * @param {'cone'|'maxMip'} [options.method='cone']  'maxMip': hierarchical trace with an exact hit; finds thin features
- *                                             that cone stepping can skip, at about 3x the tracing cost
+ * @param {'cone'|'maxMip'|'auto'} [options.method='cone']  'maxMip': hierarchical trace with an exact hit; finds thin
+ *                                             features that cone stepping can skip, at about 3x the tracing cost.
+ *                                             'auto': maxMip only where it is needed and works best, near (a texel of
+ *                                             the bake about a pixel or more: uniforms.maxMipLod) and seen at a low
+ *                                             angle (the relief's parallax over uniforms.maxMipParallax pixels), cone
+ *                                             stepping elsewhere (its mips keep far relief from aliasing). Dithered
+ *                                             across both limits, so there is no line where they meet
  * @param {object} [options.shape]             { type: 'box', size, edgeRadius, tile } or { type: 'cylinder', radius,
  *                                             height, edgeRadius, tile }: the relief continues around the edges of a
  *                                             rounded box / cylinder and follows its surface exactly (cone method)
@@ -119,8 +124,11 @@ export function parallaxOcclusion(source, options = {}) {
     steps: uniform(options.steps ?? (options.method === 'maxMip' ? 64 : 24)),
     relax: uniform(options.relax ?? 2),
     shadowSoftness: uniform(options.shadowSoftness ?? 0.25),
+    maxMipSteps: uniform(options.maxMipSteps ?? 64),      // 'auto': steps for the maxMip pixels (steps is the cone pixels')
+    maxMipLod: uniform(options.maxMipLod ?? 1),           // 'auto': maxMip where the bake's mip level would be under this
+    maxMipParallax: uniform(options.maxMipParallax ?? 24),   // 'auto': ... and the relief's full parallax over this many pixels
   };
-  const maxMip = options.method === 'maxMip';
+  const maxMip = options.method === 'maxMip', auto = options.method === 'auto';
   const shape = options.shape || null;
   if (shape && shape.type !== 'box' && shape.type !== 'cylinder') throw new Error("poppom: shape.type must be 'box' or 'cylinder'");
   let uv, uvDx, uvDy, N, Gu, Gv, hitDepth;
@@ -200,7 +208,7 @@ export function parallaxOcclusion(source, options = {}) {
     // whose deepest possible hit is still inside the mesh radius belongs to the mesh: not traced at all.
     const d0 = far ? length(positionWorld.xz.sub(cameraPosition.xz)).toVar() : null, sM = far ? length(s).mul(G.tile).toVar() : null;
     If(far ? fade.greaterThan(0.002).and(d0.add(sM).greaterThanEqual(G.radius.sub(G.band))) : fade.greaterThan(0.002), () => {
-      if (maxMip) {
+      const traceMax = (stepsMax) => {
         // Max-mip hierarchy: walk a quadtree of cell maxima (skip a cell whose highest point the ray passes above,
         // otherwise descend), then solve the hit with the bilinear patch of the leaf cell exactly. Finds thin
         // features that cone stepping can step over; costs about 3x.
@@ -212,7 +220,8 @@ export function parallaxOcclusion(source, options = {}) {
         const L = clamp(floor(log2(max(maxAbs, 1))), 0, bakeLevels).toVar(), tRes = float(1).toVar();
         const hAt = (c) => coneT.sample(c.add(0.5).div(Nf)).level(0).x;
         Loop(MAX_MIP_STEPS, ({ i }) => {
-          If(float(i).greaterThanEqual(uniforms.steps).or(t.greaterThanEqual(1)), () => { Break(); });
+          // out of steps: report where the ray has got to (still above the surface), not the bottom
+          If(float(i).greaterThanEqual(stepsMax).or(t.greaterThanEqual(1)), () => { tRes.assign(min(t, 1)); Break(); });
           const q = q0.add(st.mul(t)), cs = exp2(L), cellf = floor(q.div(cs)).toVar();
           const H = maxT.sample(cellf.add(0.5).mul(cs).div(Nf)).level(L).x;
           const tv = cellf.add(hiSide).mul(cs).sub(q0).mul(inv);            // where the ray leaves the cell, per axis
@@ -250,9 +259,13 @@ export function parallaxOcclusion(source, options = {}) {
           });
         });
         t.assign(tRes);
-      } else {
+      };
+      const traceCone = () => {
         // trace the mip of the height field whose texels are about a pixel wide (each mip has its own cone map)
-        const lod = clamp(floor(log2(max(max(min(length(dx), length(dy)), 1e-9).mul(bakeSize), 1))), 0, bakeLodMax).toVar();
+        // (the level chosen per pixel, dithered between the two nearest: a plain floor switched the whole surface to the next
+        // mip at one distance, a faint line that moved with the camera)
+        const ign = fract(fract(screenCoordinate.x.mul(0.06711056).add(screenCoordinate.y.mul(0.00583715))).mul(52.9829189));
+        const lod = clamp(floor(log2(max(max(min(length(dx), length(dy)), 1e-9).mul(bakeSize), 1)).add(ign)), 0, bakeLodMax).toVar();
         const tex = coneT, sLen = max(length(s), 1e-5).toVar();
         const tPrev = float(0).toVar(), g = float(-1).toVar();
         const gap = (tt) => tt.add(tex.sample(u0.add(s.mul(tt))).level(lod).x).sub(1);   // < 0 above the surface
@@ -273,7 +286,17 @@ export function parallaxOcclusion(source, options = {}) {
           });
           t.assign(lo.add(hi).mul(0.5));
         });
-      }
+      };
+      if (auto) {
+        const ign = fract(fract(screenCoordinate.x.mul(0.06711056).add(screenCoordinate.y.mul(0.00583715))).mul(52.9829189));
+        const lodF = log2(max(min(length(dx), length(dy)), 1e-9).mul(bakeSize));
+        const parallaxPx = length(s).div(footprint);
+        // both tests as a product of steps (0 / 1)
+        const nearK = step(lodF.add(ign), uniforms.maxMipLod.sub(1e-4)), lowK = step(uniforms.maxMipParallax.mul(ign.mul(0.5).add(0.75)), parallaxPx);
+        If(nearK.mul(lowK).greaterThan(0.5), () => { traceMax(uniforms.maxMipSteps); })
+          .Else(traceCone);
+      } else if (maxMip) traceMax(uniforms.steps);
+      else traceCone();
     });
     if (far) {     // hand over to the mesh, dithered across the band so there is no visible line
       const noise = fract(fract(screenCoordinate.x.mul(0.06711056).add(screenCoordinate.y.mul(0.00583715))).mul(52.9829189));

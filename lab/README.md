@@ -157,6 +157,23 @@ than conservative cones × 2.
 - Temporal reuse (`temporal+reproj+hmin`, CLI only): starts the march just above last frame's reprojected hit. After
 fixing its accuracy it is 12–28% faster with a still camera and slower than plain 4b once the camera moves.
 
+### Max-mip tuning (looking for 2–3×; not found)
+
+5b costs about 3 ms above the normal-map baseline against 1 ms for 4b. Measured on both textures:
+
+- **Where the time goes.** With the exact leaf solve removed entirely it still costs 2.4–2.5 ms, so the traversal is
+  the cost: about 13 steps at roughly 3× the price of a cone step. Raising the step cap from 16 to 64 adds 3.7 steps
+  on average but 1.4 ms: long-running pixels are disproportionately expensive.
+- **Kept: `capT`** (now on). At the step cap, report where the ray has got to instead of the bottom. Free, and
+  accuracy rises from 99.38% to 99.65% (hard) and 99.61% to 99.82% (cobble).
+- **Possible: `farCone0`** (off). Pixels wider than 1.4 texels use the 4b cone march. 20% faster; accuracy
+  99.4% on cobble but 92.8% on the hard texture.
+- **No good.** Pyramid in an 8-bit mip texture (`pyrTex`, 9% slower), patch in a texture (`patchTex`, slower),
+  conservative cone march first (`coneStart`, 17% faster on cobble but the 16-texel cone map is not conservative on
+  thin features: 75% on hard), going up two levels at once (`asc2`, more steps), early exit on flat cells with a min
+  pyramid (`flat`, rarely fires, 10% slower), stopping at pixel-sized cells (`pix`, 17–28% faster, 79–91%), a lower
+  step cap (24: 25% faster, 91–93%), height LOD with bias (fast but 30–89%).
+
 ### Caveats
 
 - Mesh and hybrid numbers are cobble only; a 4 px mesh probably loses thin features on the hard texture (untested).
